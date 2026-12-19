@@ -308,6 +308,40 @@ For all available options, run `python -m inference.run_stream --help`.
 
 </details>
 
+## DVD MKV Upscaling Script
+
+`dvd_upscale.py` at the repository root upscales a ripped-DVD MKV (or clip) with
+the optimized Turbo path and writes an AV1-in-MKV result next to the input by
+default:
+
+```bash
+.venv/bin/python dvd_upscale.py "/path/to/dvd.mkv" --mode 4x
+# -> /path/to/dvd_flashvsrplus_upscale_4x.mkv
+```
+
+Modes are `2x` -> `2048x1152`, `4x` -> `4096x2304`, and `4x-2x` (4x model then
+Lanczos downscale) -> `2048x1152`. Use `-o PATH` (file or directory) to choose
+another destination. The script detects anamorphic SAR/letterbox geometry,
+uses Turbo BF16/Triton with TinyDecoder/channels-last and KV-cache reuse,
+applies chunked GPU wavelet color correction, and pipes model segments directly
+into a single streaming `libsvtav1` encode (`preset 4`, `crf 24`,
+`-svtav1-params tune=0:enable-variance-boost=1`, 10-bit BT.709 limited-range tagged).
+`mkvmerge` copies all original non-video tracks, subtitles, chapters,
+attachments, and tags into the final MKV. Input decode/resize is prefetched in
+a bounded background worker and carried as compact uint8 frames until exact
+GPU normalization, GPU color correction streams directly into an asynchronous
+bounded AV1 writer so inference overlaps encoding. Live progress shows elapsed
+time, ETA, current timeline stage, and stage FPS.
+
+Encoding is resumable in fixed-duration chunks (default 300 seconds, controlled
+by `--chunk-seconds`). Completed AV1 chunks and their manifest are stored in a
+hidden `.<output-stem>.flashvsrplus_work` directory next to the output; if a run
+is interrupted, rerun the same command to skip completed chunks and continue
+from the next boundary (with `--lead-in-frames` warm-up context, default 128). Each chunk uses a deterministic distinct noise seed derived from the base seed and chunk start frame, so chunks do not reuse the same noise-latent pattern.
+Use `--restart` to discard saved chunks and start over, or `--keep-temp` to keep
+the chunk directory after success. The work directory is removed automatically
+after the final remux and verification succeed.
+
 ## Attention Backend Examples
 
 Force BSA:

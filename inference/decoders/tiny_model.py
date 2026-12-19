@@ -68,6 +68,15 @@ class TGrow(nn.Module):
         self.conv = nn.Conv2d(n_f, n_f*stride, 1, bias=False)
     def forward(self, x):
         _NT, C, H, W = x.shape
+        if x.is_contiguous(memory_format=torch.channels_last):
+            # A 1x1 conv on NHWC tensors maps directly to a single GEMM over
+            # the channel dimension; cuDNN's 1x1 BF16 path is pathologically
+            # slow at large 4K spatial sizes.
+            tokens = x.permute(0, 2, 3, 1).reshape(-1, C)
+            weight = self.conv.weight.reshape(self.conv.out_channels, C)
+            out = torch.nn.functional.linear(tokens, weight, self.conv.bias)
+            out = out.view(_NT, H, W, self.stride, C)
+            return out.permute(0, 3, 4, 1, 2).reshape(_NT * self.stride, C, H, W)
         x = self.conv(x)
         return x.reshape(-1, C, H, W)
 
@@ -211,7 +220,10 @@ def apply_model_with_memblocks(
                 elif isinstance(b, TGrow):
                     xt = _apply_block(b, (xt,))
                     NT, C_, H_, W_ = xt.shape
-                    for xt_next in reversed(xt.view(N, b.stride*C_, H_, W_).chunk(b.stride, 1)):
+                    chunks = reversed(xt.view(N, b.stride*C_, H_, W_).chunk(b.stride, 1))
+                    for xt_next in chunks:
+                        if channels_last:
+                            xt_next = xt_next.contiguous(memory_format=torch.channels_last)
                         work_queue.appendleft(TWorkItem(xt_next, i + 1))
                 else:
                     xt = _apply_block(b, (xt,))

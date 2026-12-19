@@ -406,20 +406,36 @@ def build_stream_sparse_layout(
     candidates = candidate_base.view(1, 1, query_blocks, key_blocks).expand(
         batch, heads, -1, -1
     )
+    grouped_temporal_blocks = temporal_windows // temporal_block_size
     if is_sparse:
-        q_pooled = q_windows.mean(dim=3, dtype=torch.float32)
-        k_pooled = k_windows.mean(dim=3, dtype=torch.float32)
-        scores = torch.einsum("bhqd,bhkd->bhqk", q_pooled, k_pooled)
-        scores = scores / math.sqrt(head_dim)
-        # The grouped selector ranks per-query softmax probabilities. Keep
-        # that exact ordering, but normalize in-place so logits and probs do
-        # not coexist as two full FP32 matrices on long 4K streams.
-        scores.masked_fill_(~candidates, -torch.inf)
-        scores.sub_(torch.logsumexp(scores, dim=-1, keepdim=True)).exp_()
-        grouped_temporal_blocks = temporal_windows // temporal_block_size
-        block_mask = _grouped_topk(
-            scores, candidates, grouped_temporal_blocks, topk
-        )
+        # ``_grouped_topk`` keeps at most ``topk`` entries per temporal group
+        # using a strict threshold. When there are fewer finite candidates
+        # than ``topk`` and at least one masked entry in every group, the
+        # topk threshold is -inf and the selected mask is exactly the
+        # candidate mask. Skip the pooled QK scores, softmax, and sort in
+        # that common high-resolution case (all 24 sliding layers, and the
+        # global layers at 4K when the locality window covers the cache).
+        candidate_groups = candidate_base.reshape(grouped_temporal_blocks, -1)
+        candidate_counts = candidate_groups.sum(dim=-1)
+        group_len = candidate_groups.shape[-1]
+        if (
+            bool((candidate_counts <= topk).all().item())
+            and bool((candidate_counts < group_len).all().item())
+        ):
+            block_mask = candidates
+        else:
+            q_pooled = q_windows.mean(dim=3, dtype=torch.float32)
+            k_pooled = k_windows.mean(dim=3, dtype=torch.float32)
+            scores = torch.einsum("bhqd,bhkd->bhqk", q_pooled, k_pooled)
+            scores = scores / math.sqrt(head_dim)
+            # The grouped selector ranks per-query softmax probabilities. Keep
+            # that exact ordering, but normalize in-place so logits and probs do
+            # not coexist as two full FP32 matrices on long 4K streams.
+            scores.masked_fill_(~candidates, -torch.inf)
+            scores.sub_(torch.logsumexp(scores, dim=-1, keepdim=True)).exp_()
+            block_mask = _grouped_topk(
+                scores, candidates, grouped_temporal_blocks, topk
+            )
     else:
         block_mask = candidates
     # Strict top-k uses ``score > threshold`` and can theoretically produce an

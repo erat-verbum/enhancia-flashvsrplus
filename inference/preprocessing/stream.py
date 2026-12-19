@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Iterator
 
 import torch
@@ -32,7 +33,7 @@ class TemporalVideoStream:
     def _append(self, value: torch.Tensor) -> None:
         if not value.shape[2]:
             return
-        self.buffer = value.clone() if self.buffer is None else torch.cat((self.buffer, value), dim=2)
+        self.buffer = value if self.buffer is None else torch.cat((self.buffer, value), dim=2)
         self.expanded_frames += value.shape[2]
         self.max_buffer_frames = max(self.max_buffer_frames, self.buffer.shape[2])
 
@@ -55,7 +56,9 @@ class TemporalVideoStream:
             first = self.source_frames == 0
             self.source_frames += value.shape[2]
             self.last_frame = value[:, :, -1:].clone()
-            if first:
+            if self.repeat_factor == 1:
+                expanded = value
+            elif first:
                 expanded = torch.cat((value[:, :, :1], value[:, :, 1:].repeat_interleave(self.repeat_factor, dim=2)), dim=2)
             else:
                 expanded = value.repeat_interleave(self.repeat_factor, dim=2)
@@ -96,4 +99,142 @@ class TemporalVideoStream:
         if close is not None:
             close()
         self.buffer = None
+        self.last_frame = None
+
+
+class Uint8TemporalVideoStream(TemporalVideoStream):
+    """Compact uint8 input stream for GPU-side LQ normalization.
+
+    The DVD pipeline keeps decoded/resized frames as uint8 [1,3,F,H,W]
+    tensors until the runner moves a slice to CUDA, where exact CPU-equivalent
+    float normalization is performed. This avoids large float32 CPU buffers,
+    repeated buffer concatenation/cloning, and bulk CPU->GPU conversion.
+    """
+
+    encoded_uint8 = True
+
+    def __init__(self, chunks: Iterator[torch.Tensor], compression: int, model_compression: int = 4):
+        if compression not in (1, 2, 4) or model_compression % compression:
+            raise ValueError("invalid temporal compression")
+        self.chunks = iter(chunks)
+        self.compression = compression
+        self.repeat_factor = model_compression // compression
+        self.source_frames = 0
+        self.effective_frames = 0
+        self.expanded_frames = 0
+        self.eof = False
+        self._pieces: deque[tuple[int, torch.Tensor]] = deque()
+        self.offset = 0
+        self.last_frame = None
+        self.max_buffer_frames = 0
+
+    def _append(self, value: torch.Tensor) -> None:
+        if not value.shape[2]:
+            return
+        self._pieces.append((self.expanded_frames, value))
+        self.expanded_frames += value.shape[2]
+        self.max_buffer_frames = max(
+            self.max_buffer_frames, self.expanded_frames - self.offset
+        )
+
+    def ensure(self, stop: int) -> bool:
+        while self.expanded_frames < stop and not self.eof:
+            try:
+                value = next(self.chunks)
+            except StopIteration:
+                self.eof = True
+                if not self.source_frames:
+                    raise ValueError("No frames decoded from input video")
+                self.effective_frames = target_frame_count(
+                    self.source_frames, self.compression
+                )
+                missing = (self.effective_frames - self.source_frames) * self.repeat_factor
+                if missing > 0:
+                    self._append(self.last_frame.repeat(1, 1, missing, 1, 1))
+                break
+            if (
+                value.ndim != 5
+                or value.shape[:2] != (1, 3)
+                or not value.shape[2]
+                or value.dtype != torch.uint8
+            ):
+                raise ValueError(
+                    "Input chunks must be nonempty uint8 [1,3,F,H,W] tensors"
+                )
+            if self.last_frame is not None and value.shape[-2:] != self.last_frame.shape[-2:]:
+                raise ValueError("Input chunk dimensions changed")
+            first = self.source_frames == 0
+            self.source_frames += value.shape[2]
+            self.last_frame = value[:, :, -1:].clone()
+            if self.repeat_factor == 1:
+                expanded = value
+            elif first:
+                expanded = torch.cat(
+                    (value[:, :, :1], value[:, :, 1:].repeat_interleave(self.repeat_factor, dim=2)),
+                    dim=2,
+                )
+            else:
+                expanded = value.repeat_interleave(self.repeat_factor, dim=2)
+            self._append(expanded)
+        return self.expanded_frames >= stop
+
+    def window(self, start: int, stop: int) -> torch.Tensor:
+        self.ensure(stop)
+        if start < self.offset or stop <= start:
+            raise ValueError("Requested frames have already been released or window is empty")
+        parts = []
+        cursor = start
+        for piece_start, tensor in self._pieces:
+            piece_len = tensor.shape[2]
+            piece_end = piece_start + piece_len
+            if piece_end <= cursor:
+                continue
+            if piece_start >= stop:
+                break
+            lo = max(cursor, piece_start) - piece_start
+            hi = min(stop, piece_end) - piece_start
+            if hi > lo:
+                parts.append(tensor[:, :, lo:hi])
+                cursor = piece_start + hi
+            if cursor >= stop:
+                break
+        if parts:
+            value = parts[0] if len(parts) == 1 else torch.cat(parts, dim=2)
+            total = stop - start
+            if value.shape[2] < total:
+                missing = total - value.shape[2]
+                value = torch.cat(
+                    (value, self.last_frame.repeat(1, 1, missing, 1, 1)), dim=2
+                )
+            elif value.shape[2] > total:
+                value = value[:, :, :total]
+            return value
+        if self.last_frame is None:
+            raise ValueError("Requested frames have already been released or window is empty")
+        return self.last_frame.repeat(1, 1, stop - start, 1, 1)
+
+    def release_before(self, frame: int) -> None:
+        frame = min(frame, self.expanded_frames)
+        if frame <= self.offset:
+            return
+        self.offset = frame
+        while self._pieces:
+            piece_start, tensor = self._pieces[0]
+            piece_end = piece_start + tensor.shape[2]
+            if piece_end <= frame:
+                self._pieces.popleft()
+            elif piece_start < frame:
+                self._pieces[0] = (
+                    frame,
+                    tensor[:, :, frame - piece_start :],
+                )
+                break
+            else:
+                break
+
+    def close(self) -> None:
+        close = getattr(self.chunks, "close", None)
+        if close is not None:
+            close()
+        self._pieces.clear()
         self.last_frame = None

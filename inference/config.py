@@ -152,6 +152,10 @@ class InferenceConfig:
     # faster for CUDA D2H/H2D transfers; disable only on systems that cannot
     # reserve enough pinned host memory.
     stream_cache_pin_memory: bool = True
+    # Keep DiT/decoder weights resident on the GPU while the TinyDecoder runs
+    # when VRAM headroom is known to be sufficient. Disabling the old
+    # GPU<->CPU model move removes a multi-GB transfer per decode segment.
+    stream_decode_keep_denoiser_resident: bool = False
 
     def validate(self) -> None:
         if isinstance(self.decoder, str):
@@ -204,6 +208,10 @@ class InferenceConfig:
         if len(set(self.stream_cache_offload_layers)) != len(self.stream_cache_offload_layers):
             raise ValueError("stream_cache_offload_layers cannot contain duplicates")
         self.stream_cache_offload_mode = self.stream_cache_offload_mode.lower()
+        if not isinstance(self.stream_decode_keep_denoiser_resident, bool):
+            raise TypeError(
+                "stream_decode_keep_denoiser_resident must be a boolean"
+            )
         if self.stream_cache_offload_mode not in {"auto", "never", "always"}:
             raise ValueError(
                 "stream_cache_offload_mode must be 'auto', 'never', or 'always'"

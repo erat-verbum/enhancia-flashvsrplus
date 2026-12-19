@@ -1,5 +1,5 @@
 from .input import load_lq_video, iter_lq_video, get_lq_video_fps, pil_center_crop_resize
-from .stream import TemporalVideoStream
+from .stream import TemporalVideoStream, Uint8TemporalVideoStream
 from .padding import (
     pad_video_frames,
     repeat_last_frame,
@@ -18,6 +18,7 @@ __all__ = [
     "iter_lq_video",
     "get_lq_video_fps",
     "TemporalVideoStream",
+    "Uint8TemporalVideoStream",
     "pad_video_frames",
     "pil_center_crop_resize",
     "repeat_last_frame",

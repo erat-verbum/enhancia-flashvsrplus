@@ -67,13 +67,12 @@ class TinyDecoder:
         self,
         lq_video: torch.Tensor,
         device: torch.device,
-    ) -> list[tuple[str, bool]]:
+    ) -> list[tuple[str, str]]:
         height, width = lq_video.shape[-2:]
         area = height * width
-        candidates: list[tuple[str, bool]] = []
+        candidates: list[tuple[str, str]] = []
         # The full parallel path is useful only for small latent feature maps;
-        # on 24-GiB Ada, 1080p and larger inputs are more reliable and faster
-        # with the O(1)-workspace serial executor.
+        # on 24-GiB Ada, 1080p and larger inputs use the sliced-parallel path.
         if area <= 1_000_000:
             free_mib = None
             if device.type == "cuda" and torch.cuda.is_available():
@@ -83,10 +82,39 @@ class TinyDecoder:
                     pass
             required = self._decoder_workspace_mib(height, width) + 768.0
             if free_mib is None or free_mib >= required:
-                candidates.append(("parallel", True))
+                candidates.append(("parallel", "parallel"))
         # Strict serial is always the final safety net.
-        candidates.append(("serial", False))
+        candidates.append(("serial", "serial"))
         return candidates
+
+    @staticmethod
+    def _lq_to_device(
+        value: torch.Tensor,
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+        lq_uint8: bool,
+    ) -> torch.Tensor:
+        if not lq_uint8:
+            return value.to(device=device, dtype=dtype)
+        # Normalize on GPU with an explicit float32 tensor divisor: this
+        # matches the CPU uint8 -> float32 -> [-1,1] arithmetic exactly while
+        # transferring only compact uint8 frames over PCIe. Slice in four
+        # frames to bound the transient FP32 workspace.
+        frames = int(value.shape[2])
+        out = torch.empty(
+            (value.shape[0], value.shape[1], frames, value.shape[3], value.shape[4]),
+            device=device,
+            dtype=dtype,
+        )
+        divisor = torch.tensor(127.5, device=device, dtype=torch.float32)
+        for start in range(0, frames, 4):
+            stop = min(start + 4, frames)
+            part = value[:, :, start:stop].to(device=device, non_blocking=False).float()
+            part.div_(divisor).sub_(1.0)
+            out[:, :, start:stop].copy_(part.to(dtype=dtype))
+            del part
+        return out
 
     def _decode_chunks(
         self,
@@ -95,13 +123,19 @@ class TinyDecoder:
         *,
         device: torch.device,
         dtype: torch.dtype,
-        use_parallel: bool,
+        executor: str,
         first: bool = True,
+        keep_on_device: bool = False,
+        lq_uint8: bool = False,
     ) -> torch.Tensor:
+        use_parallel = executor == "parallel"
         # Decode in bounded temporal segments. The decoder still uses its
         # internal four-latent temporal microsteps for correct memory updates.
         latent_chunk_size = 4
         outputs = []
+        device_output = None
+        device_offset = 0
+        device_total = 4 * int(latents.shape[2]) - (3 if first else 0)
         for latent_start in range(0, latents.shape[2], latent_chunk_size):
             latent_stop = min(latent_start + latent_chunk_size, latents.shape[2])
             current_latents = latents[:, :, latent_start:latent_stop].to(
@@ -113,8 +147,11 @@ class TinyDecoder:
             else:
                 frame_start = 4 * latent_start - (3 if first else 0)
                 frame_count = 4 * (latent_stop - latent_start)
-            current_lq = lq_video[:, :, frame_start : frame_start + frame_count].to(
-                device=device, dtype=dtype
+            current_lq = self._lq_to_device(
+                lq_video[:, :, frame_start : frame_start + frame_count],
+                device=device,
+                dtype=dtype,
+                lq_uint8=lq_uint8,
             )
             current = self.module.decode_video(
                 current_latents.transpose(1, 2),
@@ -122,14 +159,52 @@ class TinyDecoder:
                 show_progress_bar=False,
                 cond=current_lq,
             ).transpose(1, 2)
-            outputs.append(current.detach().to("cpu"))
+            if keep_on_device:
+                if device_output is None:
+                    device_output = torch.empty(
+                        (
+                            current.shape[0],
+                            current.shape[1],
+                            device_total,
+                            current.shape[3],
+                            current.shape[4],
+                        ),
+                        dtype=current.dtype,
+                        device=current.device,
+                    )
+                count = int(current.shape[2])
+                if device_offset + count > device_total:
+                    raise RuntimeError(
+                        "Tiny decoder produced more frames than the segment timeline"
+                    )
+                device_output[
+                    :, :, device_offset : device_offset + count
+                ].copy_(current)
+                device_offset += count
+            else:
+                outputs.append(current.detach().to("cpu"))
             del current_latents, current_lq, current
+        if keep_on_device:
+            if device_output is None or device_offset != device_total:
+                raise RuntimeError(
+                    "Tiny decoder segment frame count mismatch: "
+                    f"{device_offset} != {device_total}"
+                )
+            return device_output
         value = torch.cat(outputs, dim=2)
         outputs.clear()
         return value
 
     @torch.inference_mode()
-    def decode_stream_segment(self, latents, lq_video, *, first: bool = False):
+    def decode_stream_segment(
+        self,
+        latents,
+        lq_video,
+        *,
+        first: bool = False,
+        keep_on_device: bool = False,
+        lq_uint8: bool = False,
+    ):
         """Decode one contiguous segment while retaining TinyDecoder memory."""
         if first:
             self.reset()
@@ -140,21 +215,32 @@ class TinyDecoder:
         if mode == "auto":
             candidates = self._auto_candidates(lq_video, device)
         elif mode == "parallel":
-            candidates = [("parallel", True)]
+            candidates = [("parallel", "parallel")]
         else:
-            candidates = [("serial", False)]
-        # Snapshot the incoming history so an OOM retry cannot lose preceding
-        # segments or reuse partially updated temporal memory.
-        saved = [None if x is None else x.detach().cpu().clone() for x in self.module.mem]
-        for name, use_parallel in candidates:
-            self.module.mem = [None if x is None else x.to(device) for x in saved]
+            candidates = [("serial", "serial")]
+        # Keep references to the incoming CPU history only when another
+        # candidate exists for OOM retry. Moving to GPU creates device copies
+        # while the CPU history remains available for the retry.
+        saved = (
+            [xx for xx in self.module.mem]
+            if len(candidates) > 1
+            else None
+        )
+        for name, executor in candidates:
+            if saved is not None:
+                self.module.mem = [None if x is None else x.to(device) for x in saved]
+            else:
+                self.module.mem = [None if x is None else x.to(device) for x in self.module.mem]
             try:
                 value = self._decode_chunks(
                     latents, lq_video, device=device, dtype=dtype,
-                    use_parallel=use_parallel, first=first,
+                    executor=executor, first=first,
+                    keep_on_device=keep_on_device,
+                    lq_uint8=lq_uint8,
                 )
             except torch.cuda.OutOfMemoryError:
-                self.module.mem = saved
+                if saved is not None:
+                    self.module.mem = saved
                 if mode != "auto" or name == "serial":
                     raise
                 self.last_auto_fallbacks += 1
@@ -162,9 +248,19 @@ class TinyDecoder:
                     torch.cuda.empty_cache()
                 continue
             self.last_execution_mode = name
+            saved = None
             # No decoder activations remain on GPU while DiT resumes.
-            self.module.mem = [None if x is None else x.detach().cpu().clone()
-                               for x in self.module.mem]
+            self.module.mem = [
+                None if x is None else (
+                    x.detach().cpu()
+                    if x.device.type == "cuda"
+                    else x.detach().cpu().clone()
+                )
+                for x in self.module.mem
+            ]
+            if keep_on_device:
+                value.mul_(2).sub_(1)
+                return DecodeResult(value, None)
             return DecodeResult(value.mul_(2).sub_(1), None)
         raise RuntimeError("Tiny Decoder produced no output")
 
@@ -191,14 +287,14 @@ class TinyDecoder:
         if requested_mode == "auto":
             candidates = self._auto_candidates(lq_video, device)
         elif requested_mode == "serial":
-            candidates = [("serial", False)]
+            candidates = [("serial", "serial")]
         else:
-            candidates = [("parallel", True)]
+            candidates = [("parallel", "parallel")]
 
         last_error = None
         self.last_auto_fallbacks = 0
         try:
-            for mode, use_parallel in candidates:
+            for mode, executor in candidates:
                 self.reset()
                 try:
                     value = self._decode_chunks(
@@ -206,7 +302,7 @@ class TinyDecoder:
                         lq_video,
                         device=device,
                         dtype=dtype,
-                        use_parallel=use_parallel,
+                        executor=executor,
                     )
                 except torch.cuda.OutOfMemoryError as error:
                     last_error = error
