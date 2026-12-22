@@ -324,8 +324,10 @@ Lanczos downscale) -> `2048x1152`. Use `-o PATH` (file or directory) to choose
 another destination. The script detects anamorphic SAR/letterbox geometry,
 uses Turbo BF16/Triton with TinyDecoder/channels-last and KV-cache reuse,
 applies chunked GPU wavelet color correction, and pipes model segments directly
-into a single streaming `libsvtav1` encode (`preset 4`, `crf 24`,
-`-svtav1-params tune=0:enable-variance-boost=1`, 10-bit BT.709 limited-range tagged).
+into a streaming AV1 encode (preset 3, CRF 32,
+`tune=0:enable-variance-boost=1`, 10-bit BT.709 limited-range tagged).
+By default it also embeds a fixed AV1 Film Grain Synthesis table selected from
+the grav1synth film-preset library: **`Classic35`** (Fujifilm Eterna 250D).
 `mkvmerge` copies all original non-video tracks, subtitles, chapters,
 attachments, and tags into the final MKV. Input decode/resize is prefetched in
 a bounded background worker and carried as compact uint8 frames until exact
@@ -341,6 +343,28 @@ from the next boundary (with `--lead-in-frames` warm-up context, default 128). E
 Use `--restart` to discard saved chunks and start over, or `--keep-temp` to keep
 the chunk directory after success. The work directory is removed automatically
 after the final remux and verification succeed.
+
+### AV1 film grain presets
+
+`--grain-preset NAME` selects the fixed grav1synth AV1 FGS table embedded in
+the final AV1 stream (default `Classic35`, the 35mm Fujifilm Eterna 250D
+preset). Valid names are `Classic35`, `Classic35-1/-2/-3`, `Modern35`,
+`Modern35-1/-2/-3`, `16mm`, `16mm-1/-2/-3`, `Super8`, and `MaxMid`
+(case-insensitive; `-1/-2/-3` select the other film-stock variants listed in
+`grain_presets/grav1synth/NOTICE.md`). Pass **`--grain-preset None`** to disable
+film grain synthesis entirely. The unmodified MIT-licensed grav1synth table
+files and license live under `grain_presets/grav1synth/`.
+
+When grain is enabled the encoder stage runs ffmpeg preprocessing -> 10-bit Y4M
+-> `SvtAv1EncApp --film-grain 1 --fgs-table <chunk table>` (requires
+`SvtAv1EncApp` on `PATH`) -> ffmpeg IVF-to-Matroska remux. grav1synth presets are
+multi-segment tables sampled over ~10 s; for long-film, resumable chunked
+encoding the steady-state final infinite segment is exported as a single-segment
+table per chunk, with a deterministic nonzero initial seed advanced across the
+film. The preset/hash is part of the resume manifest, so changing
+`--grain-preset` requires `--restart`; grain metadata and decoder synthesis are
+checked during final verification. With `--grain-preset None` the original
+single-process `ffmpeg/libsvtav1` path is used.
 
 ## Attention Backend Examples
 
