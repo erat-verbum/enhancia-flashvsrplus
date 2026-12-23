@@ -131,8 +131,9 @@ def stream_block_sparse_attention(
     block_mask: torch.Tensor,
     *,
     ensure_nonempty: bool = True,
+    packed_mask: tuple[torch.Tensor, torch.Tensor] | None = None,
     block_m: int = 128,
-    block_n: int = 128,
+    block_n: int = 64,
     num_warps: int | None = None,
     num_stages: int = 2,
 ) -> torch.Tensor:
@@ -164,9 +165,28 @@ def stream_block_sparse_attention(
     q = q_windows.contiguous().reshape(batch * heads, query_blocks, BLOCK_TOKENS, head_dim)
     k = k_windows.contiguous().reshape(batch * heads, key_blocks, BLOCK_TOKENS, head_dim)
     v = v_windows.contiguous().reshape(batch * heads, key_blocks, BLOCK_TOKENS, head_dim)
-    row_counts, col_idx = block_mask_to_packed(
-        block_mask.to(device=q.device), ensure_nonempty=ensure_nonempty
-    )
+    if packed_mask is None:
+        row_counts, col_idx = block_mask_to_packed(
+            block_mask.to(device=q.device), ensure_nonempty=ensure_nonempty
+        )
+    else:
+        if not isinstance(packed_mask, (tuple, list)) or len(packed_mask) != 2:
+            raise ValueError("packed_mask must be a (row_counts, col_idx) pair")
+        row_counts, col_idx = packed_mask
+        if row_counts.device != q.device or col_idx.device != q.device:
+            raise ValueError("packed_mask must be on the same device as q")
+        if row_counts.dtype != torch.int32 or col_idx.dtype != torch.int32:
+            raise ValueError("packed_mask tensors must have dtype int32")
+        if tuple(row_counts.shape) != (batch * heads, query_blocks):
+            raise ValueError(
+                "packed_mask row_counts shape mismatch: "
+                f"{tuple(row_counts.shape)} vs {(batch * heads, query_blocks)}"
+            )
+        if tuple(col_idx.shape) != (batch * heads, query_blocks, key_blocks):
+            raise ValueError(
+                "packed_mask col_idx shape mismatch: "
+                f"{tuple(col_idx.shape)} vs {(batch * heads, query_blocks, key_blocks)}"
+            )
     out = torch.empty_like(q)
 
     grid = (batch * heads * query_blocks * (BLOCK_TOKENS // block_m),)

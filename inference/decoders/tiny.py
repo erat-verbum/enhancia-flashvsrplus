@@ -5,6 +5,7 @@ from typing import Any
 import torch
 
 from .base import DecodeResult
+from inference.preprocessing.triton_uint8 import uint8_to_normalized
 
 
 class TinyDecoder:
@@ -97,22 +98,19 @@ class TinyDecoder:
     ) -> torch.Tensor:
         if not lq_uint8:
             return value.to(device=device, dtype=dtype)
-        # Normalize on GPU with an explicit float32 tensor divisor: this
-        # matches the CPU uint8 -> float32 -> [-1,1] arithmetic exactly while
-        # transferring only compact uint8 frames over PCIe. Slice in four
-        # frames to bound the transient FP32 workspace.
+        # Bound transient FP32 workspace for non-fused/CPU/FP16 fallbacks.
         frames = int(value.shape[2])
         out = torch.empty(
             (value.shape[0], value.shape[1], frames, value.shape[3], value.shape[4]),
             device=device,
             dtype=dtype,
         )
-        divisor = torch.tensor(127.5, device=device, dtype=torch.float32)
         for start in range(0, frames, 4):
             stop = min(start + 4, frames)
-            part = value[:, :, start:stop].to(device=device, non_blocking=False).float()
-            part.div_(divisor).sub_(1.0)
-            out[:, :, start:stop].copy_(part.to(dtype=dtype))
+            part = uint8_to_normalized(
+                value[:, :, start:stop], device=device, dtype=dtype
+            )
+            out[:, :, start:stop].copy_(part)
             del part
         return out
 
@@ -127,7 +125,8 @@ class TinyDecoder:
         first: bool = True,
         keep_on_device: bool = False,
         lq_uint8: bool = False,
-    ) -> torch.Tensor:
+        microstep_sink=None,
+    ) -> torch.Tensor | None:
         use_parallel = executor == "parallel"
         # Decode in bounded temporal segments. The decoder still uses its
         # internal four-latent temporal microsteps for correct memory updates.
@@ -147,18 +146,41 @@ class TinyDecoder:
             else:
                 frame_start = 4 * latent_start - (3 if first else 0)
                 frame_count = 4 * (latent_stop - latent_start)
-            current_lq = self._lq_to_device(
-                lq_video[:, :, frame_start : frame_start + frame_count],
-                device=device,
-                dtype=dtype,
-                lq_uint8=lq_uint8,
+            lq_slice = lq_video[:, :, frame_start : frame_start + frame_count]
+            fused_uint8_cond = bool(
+                lq_uint8
+                and not use_parallel
+                and getattr(self.module, "supports_uint8_cond", False)
             )
-            current = self.module.decode_video(
-                current_latents.transpose(1, 2),
-                parallel=use_parallel,
-                show_progress_bar=False,
-                cond=current_lq,
-            ).transpose(1, 2)
+            current_lq = None
+            if fused_uint8_cond:
+                current = self.module.decode_video(
+                    current_latents.transpose(1, 2),
+                    parallel=False,
+                    show_progress_bar=False,
+                    cond_uint8=lq_slice,
+                ).transpose(1, 2)
+            else:
+                current_lq = self._lq_to_device(
+                    lq_slice,
+                    device=device,
+                    dtype=dtype,
+                    lq_uint8=lq_uint8,
+                )
+                current = self.module.decode_video(
+                    current_latents.transpose(1, 2),
+                    parallel=use_parallel,
+                    show_progress_bar=False,
+                    cond=current_lq,
+                ).transpose(1, 2)
+            if microstep_sink is not None:
+                # Deliver this bounded temporal microstep immediately instead
+                # of materializing the full segment output buffer on device.
+                current = current.mul_(2).sub_(1)
+                microstep_sink(current, lq_slice)
+                device_offset += int(current.shape[2])
+                del current_latents, current_lq, current, lq_slice
+                continue
             if keep_on_device:
                 if device_output is None:
                     device_output = torch.empty(
@@ -183,7 +205,14 @@ class TinyDecoder:
                 device_offset += count
             else:
                 outputs.append(current.detach().to("cpu"))
-            del current_latents, current_lq, current
+            del current_latents, current_lq, current, lq_slice
+        if microstep_sink is not None:
+            if device_offset != device_total:
+                raise RuntimeError(
+                    "Tiny decoder streamed segment frame count mismatch: "
+                    f"{device_offset} != {device_total}"
+                )
+            return None
         if keep_on_device:
             if device_output is None or device_offset != device_total:
                 raise RuntimeError(
@@ -204,6 +233,8 @@ class TinyDecoder:
         first: bool = False,
         keep_on_device: bool = False,
         lq_uint8: bool = False,
+        microstep_sink=None,
+        keep_mem_on_device: bool = False,
     ):
         """Decode one contiguous segment while retaining TinyDecoder memory."""
         if first:
@@ -218,46 +249,54 @@ class TinyDecoder:
             candidates = [("parallel", "parallel")]
         else:
             candidates = [("serial", "serial")]
-        # Keep references to the incoming CPU history only when another
-        # candidate exists for OOM retry. Moving to GPU creates device copies
-        # while the CPU history remains available for the retry.
-        saved = (
-            [xx for xx in self.module.mem]
-            if len(candidates) > 1
-            else None
-        )
+        if microstep_sink is not None:
+            # Streaming may already have emitted earlier microsteps; never
+            # retry after an OOM because that would duplicate output frames.
+            candidates = [("serial", "serial")]
+        # Preserve the incoming memory history (shallow list of CPU/device
+        # tensors) so any failed candidate restores the pre-call state.
+        original_mem = list(self.module.mem)
         for name, executor in candidates:
-            if saved is not None:
-                self.module.mem = [None if x is None else x.to(device) for x in saved]
-            else:
-                self.module.mem = [None if x is None else x.to(device) for x in self.module.mem]
+            self.module.mem = [
+                None if x is None else x.to(device) for x in original_mem
+            ]
             try:
                 value = self._decode_chunks(
                     latents, lq_video, device=device, dtype=dtype,
                     executor=executor, first=first,
                     keep_on_device=keep_on_device,
                     lq_uint8=lq_uint8,
+                    microstep_sink=microstep_sink,
                 )
             except torch.cuda.OutOfMemoryError:
-                if saved is not None:
-                    self.module.mem = saved
+                self.module.mem = original_mem
                 if mode != "auto" or name == "serial":
                     raise
                 self.last_auto_fallbacks += 1
                 if device.type == "cuda":
                     torch.cuda.empty_cache()
                 continue
+            except BaseException:
+                self.module.mem = original_mem
+                raise
             self.last_execution_mode = name
-            saved = None
-            # No decoder activations remain on GPU while DiT resumes.
-            self.module.mem = [
-                None if x is None else (
-                    x.detach().cpu()
-                    if x.device.type == "cuda"
-                    else x.detach().cpu().clone()
-                )
-                for x in self.module.mem
-            ]
+            if keep_mem_on_device and device.type == "cuda":
+                self.module.mem = [
+                    None if x is None else x.detach()
+                    for x in self.module.mem
+                ]
+            else:
+                # No decoder activations remain on GPU while DiT resumes.
+                self.module.mem = [
+                    None if x is None else (
+                        x.detach().cpu()
+                        if x.device.type == "cuda"
+                        else x.detach().cpu().clone()
+                    )
+                    for x in self.module.mem
+                ]
+            if microstep_sink is not None:
+                return None
             if keep_on_device:
                 value.mul_(2).sub_(1)
                 return DecodeResult(value, None)

@@ -16,6 +16,13 @@ from collections import namedtuple
 from einops import rearrange
 import torch.nn.init as init
 
+try:
+    import triton
+    import triton.language as tl
+except Exception:  # pragma: no cover - Triton is optional for CPU use.
+    triton = None
+    tl = None
+
 TWorkItem = namedtuple("TWorkItem", ("input_tensor", "block_index"))
 
 # ----------------------------
@@ -37,18 +44,20 @@ def conv(n_in, n_out, **kwargs):
 
 class Clamp(nn.Module):
     def forward(self, x):
-        return torch.tanh(x / 3) * 3
+        value = x.div(3)
+        value.tanh_()
+        return value.mul_(3)
 
 class MemBlock(nn.Module):
     def __init__(self, n_in, n_out):
         super().__init__()
         self.conv = nn.Sequential(
-            conv(n_in * 2, n_out), nn.ReLU(inplace=False),
-            conv(n_out, n_out), nn.ReLU(inplace=False),
+            conv(n_in * 2, n_out), nn.ReLU(inplace=True),
+            conv(n_out, n_out), nn.ReLU(inplace=True),
             conv(n_out, n_out)
         )
         self.skip = nn.Conv2d(n_in, n_out, 1, bias=False) if n_in != n_out else nn.Identity()
-        self.act = nn.ReLU(inplace=False)
+        self.act = nn.ReLU(inplace=True)
     def forward(self, x, past):
         return self.act(self.conv(torch.cat([x, past], 1)) + self.skip(x))
 
@@ -74,9 +83,28 @@ class TGrow(nn.Module):
             # slow at large 4K spatial sizes.
             tokens = x.permute(0, 2, 3, 1).reshape(-1, C)
             weight = self.conv.weight.reshape(self.conv.out_channels, C)
-            out = torch.nn.functional.linear(tokens, weight, self.conv.bias)
-            out = out.view(_NT, H, W, self.stride, C)
-            return out.permute(0, 3, 4, 1, 2).reshape(_NT * self.stride, C, H, W)
+            if self.stride == 1 or self.conv.bias is not None:
+                out = torch.nn.functional.linear(tokens, weight, self.conv.bias)
+                out = out.view(_NT, H, W, self.stride, C)
+                return out.permute(0, 3, 4, 1, 2).reshape(_NT * self.stride, C, H, W)
+            # Write each temporal output frame straight into NHWC/channels-last
+            # storage with per-frame GEMMs.  This avoids materializing both an
+            # interleaved [NT,H,W,stride,C] result and a full frame-major copy
+            # at 4K (several GiB of transient allocation/copy traffic).  The
+            # split GEMMs produce the same BF16 results as the single linear.
+            target = torch.empty(
+                (_NT * self.stride, H, W, C),
+                device=x.device,
+                dtype=x.dtype,
+            )
+            for nt in range(_NT):
+                frame_tokens = tokens[nt * H * W : (nt + 1) * H * W]
+                for s in range(self.stride):
+                    channel_start = s * C
+                    weight_s = weight[channel_start : channel_start + C]
+                    out_view = target[nt * self.stride + s].view(H * W, C)
+                    torch.mm(frame_tokens, weight_s.t(), out=out_view)
+            return target.permute(0, 3, 1, 2)
         x = self.conv(x)
         return x.reshape(-1, C, H, W)
 
@@ -101,6 +129,72 @@ class PixelShuffle3d(nn.Module):
 # ----------------------------
 # Generic NTCHW graph executor (kept; used by decoder)
 # ----------------------------
+
+
+
+if triton is not None:
+    @triton.jit
+    def _fused_uint8_cond_frames_kernel(
+        cond_ptr,
+        latent_ptr,
+        lut_ptr,
+        out_ptr,
+        F,
+        H,
+        W,
+        OH,
+        OW,
+        prepend,
+        C_COND: tl.constexpr,
+        C_LATENT: tl.constexpr,
+        C_TOTAL: tl.constexpr,
+        C_PAD: tl.constexpr,
+        FF: tl.constexpr,
+        HH: tl.constexpr,
+        WW: tl.constexpr,
+    ):
+        # One program builds all channels of one output latent frame/pixel
+        # in channels-last storage so the decoder can consume it directly.
+        pid = tl.program_id(0)
+        spatial = OH * OW
+        t = pid // spatial
+        rem = pid - t * spatial
+        oh = rem // OW
+        ow = rem - oh * OW
+        out_base = out_ptr + pid * C_TOTAL
+
+        offs = tl.arange(0, C_PAD)
+        mask = offs < C_COND
+        wi = offs % WW
+        tmp = offs // WW
+        hi = tmp % HH
+        tmp = tmp // HH
+        fi = tmp % FF
+        c = tmp // FF
+        padded_frame = t * FF + fi
+        src_frame = tl.maximum(padded_frame - prepend, 0)
+        in_idx = (
+            ((c * F + src_frame) * H + (oh * HH + hi)) * W
+            + (ow * WW + wi)
+        )
+        raw = tl.load(cond_ptr + in_idx, mask=mask, other=0).to(tl.int32)
+        val = tl.load(lut_ptr + raw, mask=mask)
+        tl.store(out_base + offs, val, mask=mask)
+
+        offs_l = tl.arange(0, 16)
+        latent_mask = offs_l < C_LATENT
+        lat_idx = ((t * C_LATENT + offs_l) * OH + oh) * OW + ow
+        lat = tl.load(latent_ptr + lat_idx, mask=latent_mask, other=0.0)
+        tl.store(out_base + C_COND + offs_l, lat, mask=latent_mask)
+else:
+    _fused_uint8_cond_frames_kernel = None
+
+
+from inference.preprocessing.triton_uint8 import (
+    uint8_norm_lut as _uint8_norm_lut,
+    uint8_to_normalized,
+)
+
 
 def _apply_block(block, inputs):
     """Run one decoder block in inference mode."""
@@ -147,6 +241,7 @@ def apply_model_with_memblocks(
     show_progress_bar,
     mem=None,
     channels_last=False,
+    prepared_frames=None,
 ):
     """
     Apply a sequential model with memblocks to the given input.
@@ -165,6 +260,10 @@ def apply_model_with_memblocks(
     N, T, C, H, W = x.shape
     if mem is None:
         mem = [None] * len(model)
+    if prepared_frames is not None:
+        if parallel or not channels_last or len(prepared_frames) != T:
+            raise ValueError("prepared_frames require the serial channels-last path")
+        N = 1
     if parallel:
         x, mem = _apply_parallel_chunk(
             model,
@@ -175,15 +274,19 @@ def apply_model_with_memblocks(
         )
     else:
         out = []
-        x4 = x.reshape(N, T * C, H, W)
-        if channels_last:
-            x4 = x4.contiguous(memory_format=torch.channels_last)
-        initial_frames = x4.chunk(T, dim=1)
-        if channels_last:
-            initial_frames = tuple(
-                frame.contiguous(memory_format=torch.channels_last)
-                for frame in initial_frames
-            )
+        if prepared_frames is not None:
+            initial_frames = prepared_frames
+        else:
+            x4 = x.reshape(N, T * C, H, W)
+            initial_frames = x4.chunk(T, dim=1)
+            if channels_last:
+                # Convert each frame slice once. Converting x4 as a whole first
+                # would copy all frames, only for the per-frame channel slices to
+                # be copied again because channel slices are not contiguous in NHWC.
+                initial_frames = tuple(
+                    frame.contiguous(memory_format=torch.channels_last)
+                    for frame in initial_frames
+                )
         work_queue = deque(TWorkItem(frame, 0) for frame in initial_frames)
         progress_bar = tqdm(range(T), disable=not show_progress_bar)
         while work_queue:
@@ -220,7 +323,12 @@ def apply_model_with_memblocks(
                 elif isinstance(b, TGrow):
                     xt = _apply_block(b, (xt,))
                     NT, C_, H_, W_ = xt.shape
-                    chunks = reversed(xt.view(N, b.stride*C_, H_, W_).chunk(b.stride, 1))
+                    if channels_last and NT == N * b.stride:
+                        # Frame-major NHWC storage: temporal subframe s for
+                        # every batch item is xt[s::stride].
+                        chunks = tuple(xt[s::b.stride] for s in reversed(range(b.stride)))
+                    else:
+                        chunks = reversed(xt.view(N, b.stride*C_, H_, W_).chunk(b.stride, 1))
                     for xt_next in chunks:
                         if channels_last:
                             xt_next = xt_next.contiguous(memory_format=torch.channels_last)
@@ -236,8 +344,75 @@ def apply_model_with_memblocks(
 # Decoder-only TAEHV
 # ----------------------------
 
+
+
+def _prepare_uint8_cond_frames(x, cond_uint8, pixel_shuffle):
+    """Fuse uint8 normalization, PixelShuffle3d, channel concat and NHWC layout.
+
+    Returns one channels-last `[1, C_total, OH, OW]` frame per latent input frame.
+    """
+    if (
+        _fused_uint8_cond_frames_kernel is None
+        or not x.is_cuda
+        or x.dtype != torch.bfloat16
+        or cond_uint8.dtype != torch.uint8
+    ):
+        return None
+    if x.ndim != 5 or x.shape[0] != 1 or x.shape[2] != 16:
+        return None
+    if cond_uint8.ndim != 5 or cond_uint8.shape[:2] != (1, 3):
+        return None
+    FF, HH, WW = int(pixel_shuffle.ff), int(pixel_shuffle.hh), int(pixel_shuffle.ww)
+    if (FF, HH, WW) != (4, 8, 8):
+        return None
+    F = int(cond_uint8.shape[2])
+    H, W = int(cond_uint8.shape[3]), int(cond_uint8.shape[4])
+    C_latent = int(x.shape[2])
+    T = int(x.shape[1])
+    C_total = C_latent + 3 * FF * HH * WW
+    OH, OW = int(x.shape[3]), int(x.shape[4])
+    if C_latent != 16 or C_total != 784 or T != 4:
+        return None
+    if H != OH * HH or W != OW * WW:
+        return None
+    prepend = FF - (F % FF) if F % FF else 0
+    if (F + prepend) // FF != T:
+        return None
+    cond_gpu = cond_uint8.to(device=x.device)
+    if not cond_gpu.is_contiguous():
+        cond_gpu = cond_gpu.contiguous()
+    latent = x[0]
+    if not latent.is_contiguous():
+        latent = latent.contiguous()
+    out_storage = torch.empty(
+        (T, OH, OW, C_total), device=x.device, dtype=x.dtype
+    )
+    lut = _uint8_norm_lut(x.device)
+    grid = (T * OH * OW,)
+    _fused_uint8_cond_frames_kernel[grid](
+        cond_gpu,
+        latent,
+        lut,
+        out_storage,
+        F, H, W, OH, OW, prepend,
+        C_COND=768,
+        C_LATENT=C_total - 768,
+        C_TOTAL=C_total,
+        C_PAD=1024,
+        FF=FF,
+        HH=HH,
+        WW=WW,
+        num_warps=4,
+    )
+    return tuple(
+        out_storage[t].view(1, OH, OW, C_total).permute(0, 3, 1, 2)
+        for t in range(T)
+    )
+
+
 class TAEHV(nn.Module):
     image_channels = 3
+    supports_uint8_cond = True
     def __init__(
         self,
         checkpoint_path="taehv.pth",
@@ -256,7 +431,7 @@ class TAEHV(nn.Module):
 
         # Build the decoder "skeleton"
         base_decoder = nn.Sequential(
-            Clamp(), conv(self.latent_channels, n_f[0]), nn.ReLU(inplace=False),
+            Clamp(), conv(self.latent_channels, n_f[0]), nn.ReLU(inplace=True),
 
             MemBlock(n_f[0], n_f[0]), MemBlock(n_f[0], n_f[0]), MemBlock(n_f[0], n_f[0]),
             nn.Upsample(scale_factor=2 if decoder_space_upscale[0] else 1),
@@ -273,7 +448,7 @@ class TAEHV(nn.Module):
             TGrow(n_f[2], 2 if decoder_time_upscale[1] else 1),
             conv(n_f[2], n_f[3], bias=False),
 
-            nn.ReLU(inplace=False), conv(n_f[3], TAEHV.image_channels),
+            nn.ReLU(inplace=True), conv(n_f[3], TAEHV.image_channels),
         )
 
         # Inline deepening: insert (IdentityConv2d(k=3) + ReLU) after every ReLU
@@ -308,7 +483,7 @@ class TAEHV(nn.Module):
                 if C is not None:
                     for _ in range(how_many_each):
                         new_layers.append(IdentityConv2d(C, kernel_size=k, bias=False))
-                        new_layers.append(nn.ReLU(inplace=False))
+                        new_layers.append(nn.ReLU(inplace=True))
         return nn.Sequential(*new_layers)
 
     def patch_tgrow_layers(self, sd):
@@ -321,13 +496,51 @@ class TAEHV(nn.Module):
                     sd[key] = sd[key][-new_sd[key].shape[0]:]
         return sd
 
-    def decode_video(self, x, parallel=True, show_progress_bar=False, cond=None):
+    def decode_video(
+        self, x, parallel=True, show_progress_bar=False, cond=None,
+        cond_uint8=None,
+    ):
         """Decode a sequence of frames from latents.
 
         x: NTCHW latent tensor; returns NTCHW RGB in ~[0, 1].
         """
         trim_flag = self.mem[-8] is None  # keeps original relative check
 
+        prepared_frames = None
+        if cond_uint8 is not None:
+            if cond is not None:
+                raise ValueError("Provide cond or cond_uint8, not both")
+            if not parallel and self.use_channels_last:
+                pixel = self.pixel_shuffle
+                # Only the fixed decoder pixel shuffle geometry has a fused
+                # uint8 conditioning path; otherwise normalize and use cond.
+                if (
+                    pixel.ff == 4 and pixel.hh == 8 and pixel.ww == 8
+                    and x.ndim == 5 and x.shape[1] == 4 and x.shape[2] == 16
+                ):
+                    prepared_frames = _prepare_uint8_cond_frames(
+                        x, cond_uint8, pixel
+                    )
+                    if prepared_frames is not None:
+                        T = len(prepared_frames)
+                        x, self.mem = apply_model_with_memblocks(
+                            self.decoder,
+                            x,
+                            parallel,
+                            show_progress_bar,
+                            mem=self.mem,
+                            channels_last=True,
+                            prepared_frames=prepared_frames,
+                        )
+                        if trim_flag:
+                            return x[:, self.frames_to_trim:]
+                        return x
+            # Fallback: normalize uint8 with the exact LUT/arithmetic and use
+            # the standard pixel-shuffle/cat path (CPU, FP16/FP32, parallel,
+            # non-default geometry, or partial latent chunks).
+            cond = uint8_to_normalized(
+                cond_uint8, device=x.device, dtype=x.dtype
+            )
         if cond is not None:
             x = torch.cat([self.pixel_shuffle(cond), x], dim=2)
 

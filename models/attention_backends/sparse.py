@@ -9,6 +9,11 @@ import torch.nn.functional as F
 
 from ..config import AttentionConfig
 
+try:
+    from flashvsr_attn.layout import block_mask_to_packed
+except ImportError:  # Optional inference-only CUDA package.
+    block_mask_to_packed = None
+
 
 @dataclass(frozen=True)
 class SparseAttentionLayout:
@@ -23,6 +28,7 @@ class StreamSparseAttentionLayout:
     block_mask: torch.Tensor
     cache_indices: torch.Tensor
     block_token_size: int
+    packed_mask: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
 def _ceil_multiple(value: int, multiple: int) -> int:
@@ -356,6 +362,73 @@ def build_temporal_local_sparse_layout(
     return SparseAttentionLayout(mask, padded_shape, grid_shape, block_tokens)
 
 
+@lru_cache(maxsize=8)
+def _cached_static_stream_layout(
+    batch: int,
+    heads: int,
+    query_blocks: int,
+    key_blocks: int,
+    rows: int,
+    cols: int,
+    local_range: int | None,
+    topk: int,
+    grouped_temporal_blocks: int,
+    cache_temporal_groups: int,
+    block_tokens: int,
+    is_sparse: bool,
+    device_type: str,
+    device_index: int,
+    need_packed: bool,
+):
+    """Cache the Q/K-independent stream layout and packed kernel mask.
+
+    When top-k is non-binding for every temporal group, the sparse draft mask
+    is exactly the static candidate mask regardless of token values.  Cache
+    that mask and its packed CSR-like representation once per shape so repeated
+    layers/chunks avoid rebuilding masks and synchronizing on GPU reductions.
+    Returns ``None`` when draft top-k actually depends on Q/K scores.
+    """
+    spatial_blocks = rows * cols
+    candidate_base = _stream_candidate_mask(
+        query_blocks, key_blocks, rows, cols, local_range,
+        device_type, device_index,
+    )
+    if is_sparse:
+        group_len = candidate_base.numel() // grouped_temporal_blocks
+        counts = candidate_base.reshape(grouped_temporal_blocks, -1).sum(dim=-1)
+        if not (
+            bool((counts <= topk).all().item())
+            and bool((counts < group_len).all().item())
+        ):
+            return None
+    block_mask = candidate_base.view(1, 1, query_blocks, key_blocks)
+    empty = ~block_mask.any(dim=-1, keepdim=True)
+    if bool(empty.any().item()):
+        first_candidate = candidate_base.to(torch.int32).argmax(
+            dim=-1, keepdim=True
+        )
+        fallback = torch.zeros_like(block_mask).scatter_(
+            -1, first_candidate.view(1, 1, query_blocks, 1), True
+        )
+        block_mask = torch.where(empty, fallback, block_mask)
+    block_mask = block_mask.expand(batch, heads, -1, -1)
+    keep = min(max(int(cache_temporal_groups), 1) * spatial_blocks, key_blocks)
+    device = torch.device(device_type, device_index)
+    indices = torch.arange(key_blocks - keep, key_blocks, device=device)
+    indices = indices.view(1, 1, keep).expand(batch, heads, keep)
+    packed = None
+    if need_packed and block_mask_to_packed is not None:
+        packed = block_mask_to_packed(block_mask, ensure_nonempty=False)
+    return StreamSparseAttentionLayout(block_mask, indices, block_tokens, packed)
+
+
+def clear_stream_layout_caches() -> None:
+    """Release cached CUDA masks/packed layouts (call at run teardown)."""
+    _cached_static_stream_layout.cache_clear()
+    _stream_candidate_mask.cache_clear()
+    _temporal_local_candidate_mask.cache_clear()
+
+
 @torch.no_grad()
 def build_stream_sparse_layout(
     q_windows: torch.Tensor,
@@ -368,6 +441,7 @@ def build_stream_sparse_layout(
     temporal_block_size: int,
     local_range: int | None,
     is_sparse: bool = True,
+    need_packed: bool = True,
 ) -> StreamSparseAttentionLayout:
     """Block-causal draft mask/cache policy used by FlashVSR 1.1 stream.
 
@@ -394,6 +468,15 @@ def build_stream_sparse_layout(
     device_index = q_windows.device.index
     if device_index is None:
         device_index = 0
+    grouped_temporal_blocks = temporal_windows // temporal_block_size
+    cached = _cached_static_stream_layout(
+        batch, heads, query_blocks, key_blocks, rows, cols, local_range,
+        int(topk), grouped_temporal_blocks, cache_temporal_groups,
+        block_tokens, bool(is_sparse), q_windows.device.type, device_index,
+        bool(need_packed),
+    )
+    if cached is not None:
+        return cached
     candidate_base = _stream_candidate_mask(
         query_blocks,
         key_blocks,
@@ -406,7 +489,6 @@ def build_stream_sparse_layout(
     candidates = candidate_base.view(1, 1, query_blocks, key_blocks).expand(
         batch, heads, -1, -1
     )
-    grouped_temporal_blocks = temporal_windows // temporal_block_size
     if is_sparse:
         # ``_grouped_topk`` keeps at most ``topk`` entries per temporal group
         # using a strict threshold. When there are fewer finite candidates

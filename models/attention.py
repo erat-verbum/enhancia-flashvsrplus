@@ -7,8 +7,19 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+try:
+    import triton
+    import triton.language as tl
+except Exception:  # pragma: no cover - optional inference-only path
+    triton = None
+    tl = None
+
 from .config import AttentionConfig
 from .embeddings import apply_rope_3d
+from .fused_attn_prep import (
+    fused_norm_rope_partition,
+    supports_fused_norm_rope_partition,
+)
 from .attention_backends import (
     build_sparse_layout,
     build_temporal_local_sparse_layout,
@@ -39,6 +50,38 @@ class AttentionRuntime:
     stream_release_workspaces: bool = False
 
 
+
+
+if triton is not None:
+    @triton.jit
+    def _rms_norm_bf16_kernel(x_ptr, w_ptr, out_ptr, C: tl.constexpr, eps, BLOCK_C: tl.constexpr):
+        row = tl.program_id(0)
+        offs = tl.arange(0, BLOCK_C)
+        mask = offs < C
+        x = tl.load(x_ptr + row * C + offs, mask=mask, other=0.0).to(tl.float32)
+        var = tl.sum(x * x, axis=0) / C
+        rstd = tl.rsqrt(var + eps)
+        norm = x * rstd
+        # Preserve PyTorch's BF16 rounding of the normalized value before the
+        # learned weight multiply.
+        norm_d = norm.to(tl.bfloat16).to(tl.float32)
+        w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        out = (norm_d * w).to(tl.bfloat16)
+        tl.store(out_ptr + row * C + offs, out, mask=mask)
+else:
+    _rms_norm_bf16_kernel = None
+
+
+def _rms_norm_cuda(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    x = x.contiguous()
+    out = torch.empty_like(x)
+    channels = int(x.shape[-1])
+    rows = x.numel() // channels
+    block = triton.next_power_of_2(channels)
+    _rms_norm_bf16_kernel[(rows,)](x, weight, out, channels, eps, BLOCK_C=block, num_warps=4)
+    return out
+
+
 class RMSNorm(nn.Module):
     def __init__(self, dim: int, eps: float = 1e-6):
         super().__init__()
@@ -46,6 +89,22 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            _rms_norm_bf16_kernel is not None
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and self.weight.dtype == torch.bfloat16
+            and self.weight.device == x.device
+            and self.weight.is_contiguous()
+            and x.is_contiguous()
+            and x.stride(-1) == 1
+            and x.shape[-1] <= 8192
+            and not (
+                torch.is_grad_enabled()
+                and (x.requires_grad or self.weight.requires_grad)
+            )
+        ):
+            return _rms_norm_cuda(x, self.weight, self.eps)
         value = x.float()
         value = value * torch.rsqrt(value.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         return value.to(dtype=x.dtype) * self.weight
@@ -197,24 +256,65 @@ class BlockSparseSelfAttention(DenseSelfAttention):
             raise ValueError(
                 f"stream token shape {runtime.token_shape} must be divisible by {window}"
             )
-        q = apply_rope_3d(
-            self._heads(self.norm_q(self.q(x))),
-            runtime.token_shape,
-            temporal_offset=runtime.temporal_offset,
+        fused_ok = (
+            supports_fused_norm_rope_partition(
+                x, self.norm_q.weight, runtime.token_shape, window,
+                num_heads=self.num_heads, head_dim=self.head_dim,
+            )
+            and supports_fused_norm_rope_partition(
+                x, self.norm_k.weight, runtime.token_shape, window,
+                num_heads=self.num_heads, head_dim=self.head_dim,
+            )
         )
-        k = apply_rope_3d(
-            self._heads(self.norm_k(self.k(x))),
-            runtime.token_shape,
-            temporal_offset=runtime.temporal_offset,
-        )
-        v = self._heads(self.v(x))
-        q_windows, padded_shape, grid_shape = partition_heads(q, runtime.token_shape, window)
-        k_windows, _, _ = partition_heads(k, runtime.token_shape, window)
-        v_windows, _, _ = partition_heads(v, runtime.token_shape, window)
-        if runtime.stream_release_workspaces:
-            # Window partition has its own storage. The unpartitioned Q/K/V
-            # are no longer consumed by this inference-only path.
-            del q, k, v
+        q_windows = None
+        k_windows = None
+        v = None
+        if fused_ok:
+            q_windows = fused_norm_rope_partition(
+                self.q(x),
+                self.norm_q.weight,
+                self.norm_q.eps,
+                runtime.token_shape,
+                window,
+                temporal_offset=runtime.temporal_offset,
+                num_heads=self.num_heads,
+                head_dim=self.head_dim,
+            )
+            k_windows = fused_norm_rope_partition(
+                self.k(x),
+                self.norm_k.weight,
+                self.norm_k.eps,
+                runtime.token_shape,
+                window,
+                temporal_offset=runtime.temporal_offset,
+                num_heads=self.num_heads,
+                head_dim=self.head_dim,
+            )
+            v = self._heads(self.v(x))
+        if q_windows is not None and k_windows is not None:
+            v_windows, padded_shape, grid_shape = partition_heads(
+                v, runtime.token_shape, window
+            )
+            if runtime.stream_release_workspaces:
+                del v
+        else:
+            if v is None:
+                v = self._heads(self.v(x))
+            q = apply_rope_3d(
+                self._heads(self.norm_q(self.q(x))),
+                runtime.token_shape,
+                temporal_offset=runtime.temporal_offset,
+            )
+            k = apply_rope_3d(
+                self._heads(self.norm_k(self.k(x))),
+                runtime.token_shape,
+                temporal_offset=runtime.temporal_offset,
+            )
+            q_windows, padded_shape, grid_shape = partition_heads(q, runtime.token_shape, window)
+            k_windows, _, _ = partition_heads(k, runtime.token_shape, window)
+            v_windows, _, _ = partition_heads(v, runtime.token_shape, window)
+            if runtime.stream_release_workspaces:
+                del q, k, v
         if use_cache and runtime.stream_cache is not None:
             cache_k, cache_v = runtime.stream_cache
             k_windows = torch.cat([cache_k.to(k_windows), k_windows], dim=2)
@@ -238,6 +338,7 @@ class BlockSparseSelfAttention(DenseSelfAttention):
             temporal_block_size=runtime.stream_block_size,
             local_range=self._stream_local_range(),
             is_sparse=self.config.is_sparse,
+            need_packed=(self.config.kernel == "triton_block_sparse"),
         )
         batch, heads, query_blocks, block_tokens, head_dim = q_windows.shape
         key_blocks = k_windows.shape[2]
@@ -259,6 +360,7 @@ class BlockSparseSelfAttention(DenseSelfAttention):
                 v_windows,
                 layout.block_mask,
                 ensure_nonempty=False,
+                packed_mask=layout.packed_mask,
                 block_m=runtime.stream_block_m,
             )
         else:

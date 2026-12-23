@@ -63,6 +63,10 @@ _ROPE_ROTATION_CACHE: "OrderedDict[tuple, tuple[torch.Tensor, torch.Tensor]]" = 
 _ROPE_ROTATION_CACHE_SIZE = 2
 
 
+def clear_rope_rotation_cache() -> None:
+    _ROPE_ROTATION_CACHE.clear()
+
+
 def _rope_rotation(
     shape: tuple[int, int, int],
     head_dim: int,

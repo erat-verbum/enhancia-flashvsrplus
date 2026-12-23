@@ -156,6 +156,8 @@ class InferenceConfig:
     # when VRAM headroom is known to be sufficient. Disabling the old
     # GPU<->CPU model move removes a multi-GB transfer per decode segment.
     stream_decode_keep_denoiser_resident: bool = False
+    stream_decode_keep_decoder_mem_resident: bool = False
+    stream_prefetch_original_cache: bool = True
 
     def validate(self) -> None:
         if isinstance(self.decoder, str):
@@ -212,6 +214,12 @@ class InferenceConfig:
             raise TypeError(
                 "stream_decode_keep_denoiser_resident must be a boolean"
             )
+        if not isinstance(self.stream_decode_keep_decoder_mem_resident, bool):
+            raise TypeError(
+                "stream_decode_keep_decoder_mem_resident must be a boolean"
+            )
+        if not isinstance(self.stream_prefetch_original_cache, bool):
+            raise TypeError("stream_prefetch_original_cache must be a boolean")
         if self.stream_cache_offload_mode not in {"auto", "never", "always"}:
             raise ValueError(
                 "stream_cache_offload_mode must be 'auto', 'never', or 'always'"

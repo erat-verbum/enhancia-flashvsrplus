@@ -952,9 +952,11 @@ class AV1Writer:
         self.skip_frames = max(int(skip_frames), 0)
         self.progress_base = int(progress_base)
         self.label = label
-        # Each 8-frame RGB48 payload is ~432 MiB; keep queue depth small so a
-        # peak delivery cannot add multiple GiB of host RAM pressure.
-        self.queue: queue.Queue = queue.Queue(maxsize=2)
+        # Each 8-frame RGB48 payload is ~231 MiB; keep queue depth modest so
+        # a delivery burst can decouple from encoder pipe backpressure without
+        # adding multiple GiB of host RAM pressure.
+        self.queue: queue.Queue = queue.Queue(maxsize=4)
+        self._free_payloads: queue.Queue = queue.Queue()
         self.stop_event = threading.Event()
         self.error: BaseException | None = None
         self._aborted = False
@@ -1094,6 +1096,11 @@ class AV1Writer:
                             f"AV1 encoder pipe closed: {self._stderr_text()}"
                         ) from exc
                     raise
+                if getattr(payload, "_dvd_writer_recycle", False):
+                    try:
+                        self._free_payloads.put_nowait(payload)
+                    except queue.Full:
+                        pass
                 self.total_frames += frames
                 self.ui.update(
                     frames=self.progress_base + self.total_frames,
@@ -1175,12 +1182,25 @@ class AV1Writer:
                 f"Expected 3 colour channels, got {tuple(segment_video.shape)}"
             )
         kept = int(segment_video.shape[2])
-        value = segment_video.detach().to(torch.float32)
-        value = value.clamp(-1.0, 1.0)
-        value = value.add_(1.0).mul_(32767.5).round_().clamp_(0, 65535)
-        value = value.to(torch.uint16)
-        value = value[0].permute(1, 2, 3, 0).contiguous()
-        cpu = value.to(device="cpu", non_blocking=False)
+        value = None
+        frame_major = segment_video.transpose(1, 2)
+        if frame_major.is_contiguous():
+            from inference.postprocessing.triton_pack import pack_bf16_frames_to_rgb48
+            value = pack_bf16_frames_to_rgb48(frame_major[0])
+        if value is None:
+            value = segment_video.detach().to(torch.float32)
+            value = value.clamp(-1.0, 1.0)
+            value.add_(1.0).mul_(32767.5).round_().clamp_(0, 65535)
+            value = value.to(torch.uint16)
+            value = value[0].permute(1, 2, 3, 0).contiguous()
+        try:
+            cpu = self._free_payloads.get_nowait()
+        except queue.Empty:
+            cpu = None
+        if cpu is None or tuple(cpu.shape) != tuple(value.shape) or cpu.dtype != value.dtype:
+            cpu = torch.empty(value.shape, dtype=value.dtype)
+            cpu._dvd_writer_recycle = True
+        cpu.copy_(value, non_blocking=False)
         self._enqueue(cpu, kept)
 
     def _finish_procs(self, *, terminate: bool) -> list[int | None]:
@@ -1542,8 +1562,6 @@ def verify_output(
     if problems:
         raise RuntimeError("Output verification failed: " + "; ".join(problems))
 
-    out_info = _probe_json(output, count_packets=False)
-    v_info = next(s for s in out_info["streams"] if s.get("codec_type") == "video")
     ui.update(frames=1, total_frames=1,
               extra=f"codec av1 10-bit · {layout.output_w}×{layout.output_h} · "
                     f"fps {media.fps} · frames {packets or expected_frames} · "
@@ -1710,7 +1728,7 @@ def run(args: argparse.Namespace) -> int:
             config = stream_config_for_mode(
                 "turbo",
                 device=args.device,
-                decode_every=16,
+                decode_every=64,
                 tiny_decoder_mode="auto",
                 color_correction=True,
                 color_correction_chunk_size=8,
@@ -1719,6 +1737,12 @@ def run(args: argparse.Namespace) -> int:
             )
             config.stream_cache_pin_memory = True
             config.stream_ffn_chunk_tokens = None
+            spatial_blocks = (layout.model_h // 128) * (layout.model_w // 128)
+            # Prefetching one original-layer KV cache on a side stream is a
+            # win at the standard 4K letterbox geometry, but at larger
+            # full-frame models its peak allocation can push the 24 GB card
+            # too close to capacity; skip prefetch there.
+            config.stream_prefetch_original_cache = spatial_blocks <= 330
             config.sparse_kv_ratio = 3.0
             config.stream_cache_offload_mode = "always"
             if layout.model_scale == 4:
@@ -1743,7 +1767,7 @@ def run(args: argparse.Namespace) -> int:
             os.chdir(old_cwd)
         ui.update(frames=1, total_frames=1,
                   extra=f"device {args.device} · bf16 · turbo hybrid-b25 · "
-                        f"decode_every 16 · temporal compression 4 · "
+                        f"decode_every {config.decoder.decode_every} · temporal compression 4 · "
                         f"KV offload {len(config.stream_cache_offload_layers)} layers")
         ui.finish_stage(f"loaded in {load_s:.2f}s; "
                         f"offload layers={len(config.stream_cache_offload_layers)}, "
@@ -1811,7 +1835,7 @@ def run(args: argparse.Namespace) -> int:
                     start_frame=decode_start,
                     max_frames=leadin_actual + chunk_frames,
                 )
-                prefetched_chunks = _PrefetchChunks(chunks_iter, maxsize=2)
+                prefetched_chunks = _PrefetchChunks(chunks_iter, maxsize=1)
                 try:
                     first_chunk = next(prefetched_chunks)
                 except StopIteration:

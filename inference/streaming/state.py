@@ -24,6 +24,7 @@ class StreamState:
     # Optional CUDA copy stream/event state used by pinned KV offload.
     attention_cache_ready_events: list[Any] = field(default_factory=list)
     attention_cache_transfer_stream: Any = None
+    attention_cache_prefetch_stream: Any = None
     # Experimental exact-copy optimizations, selected by DiT-only benchmarks.
     compact_cache: bool = False
     reuse_host_cache: bool = False

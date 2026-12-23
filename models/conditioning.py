@@ -116,10 +116,10 @@ class LQProjection(nn.Module):
             )
 
         x = self.pixel_shuffle(video_clip)
-        next_cache1 = x[:, :, -2:].clone()
+        next_cache1 = x[:, :, -2:]
         x = self.act(self.norm1(self.conv1(x, self._stream_cache1)))
         self._stream_cache1 = next_cache1
-        next_cache2 = x[:, :, -2:].clone()
+        next_cache2 = x[:, :, -2:]
         if self._stream_clip_index == 0:
             self._stream_cache2 = next_cache2
             self._stream_clip_index += 1
@@ -149,10 +149,10 @@ class LQProjection(nn.Module):
                     f"FlashVSR 1.1 LQ projection requires complete 4-frame chunks, got {chunk.shape[2]}"
                 )
             x = self.pixel_shuffle(chunk)
-            next_cache1 = x[:, :, -2:].clone()
+            next_cache1 = x[:, :, -2:]
             x = self.act(self.norm1(self.conv1(x, cache1)))
             cache1 = next_cache1
-            next_cache2 = x[:, :, -2:].clone()
+            next_cache2 = x[:, :, -2:]
             if chunk_index == 0:
                 cache2 = next_cache2
                 continue
