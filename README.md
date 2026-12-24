@@ -1,474 +1,274 @@
-<div align="center">
+# enhancia-flashvsrplus
 
-<h1>⚡ FlashVSR+</h1>
+Dockerized single-GPU worker and direct CLI that upscales one video MKV with
+[FlashVSR+](https://github.com/OpenImagingLab/FlashVSR_Plus) Turbo and writes a new AV1 10-bit MKV.
+It runs one job at a time, supports pause/resume/cancel, persists jobs and resumable chunk
+checkpoints in `/state`, preserves all non-video streams and metadata, enables AV1 film grain by
+default, feeds native anamorphic storage active pixels directly to the model, and **never modifies
+the source MKV or overwrites an existing output**.
 
-<p>
-  <strong>Ruchang Yao<sup>1,2</sup> &nbsp; Shi Guo<sup>1,†</sup> &nbsp; Junhao Zhuang<sup>3</sup> &nbsp; Mingde Yao<sup>2,4</sup> &nbsp; Xin Cai<sup>1,2</sup></strong><br>
-  <strong>Jiahao Zhan<sup>2</sup> &nbsp; Bin Fu<sup>1</sup> &nbsp; Xinyuan Chen<sup>1</sup> &nbsp; Yu Qiao<sup>1</sup> &nbsp; Tianfan Xue<sup>1,2,4,†</sup></strong>
-</p>
+- Product contract: [`REQUIREMENTS.md`](REQUIREMENTS.md)
+- Contributor / agent guide: [`AGENTS.md`](AGENTS.md)
 
-<p>
-  <sup>1</sup>Shanghai AI Lab &nbsp; <sup>2</sup>MMLAB CUHK &nbsp; <sup>3</sup>Tsinghua University &nbsp; <sup>4</sup>CPII under InnoHK<br>
-  <sup>†</sup> Corresponding authors.
-</p>
+## Upstream relationship
 
-<p>
-  <a href="https://flashvsr.tech"><img src="https://img.shields.io/badge/Project-333333?style=flat&amp;logo=googlechrome&amp;logoColor=white" alt="Project"></a>
-  &nbsp;
-  <a href="https://huggingface.co/ruchangyao/FlashVSR_plus"><img src="https://img.shields.io/badge/Models-333333?style=flat&amp;logo=huggingface&amp;logoColor=FFD21E" alt="Models"></a>
-  &nbsp;
-  <a href="https://huggingface.co/datasets/ruchangyao/FlashVSR_Plus_Dataset"><img src="https://img.shields.io/badge/Dataset-333333?style=flat&amp;logo=huggingface&amp;logoColor=FFD21E" alt="Dataset"></a>
-  &nbsp;
-  <a href="https://arxiv.org/abs/2610.17552"><img src="https://img.shields.io/badge/arXiv-333333?style=flat&amp;logo=arxiv&amp;logoColor=white" alt="arXiv"></a>
-</p>
+This repository is based on
+[`OpenImagingLab/FlashVSR_Plus`](https://github.com/OpenImagingLab/FlashVSR_Plus) at upstream base
+commit `b515ffc6dba57fdc9ad84c66cadd87d05f27590a`. The upstream model/inference code remains in
+`inference/`, `models/`, `model_io/` and `flashvsr_plus/`; the product engine and worker live in
+`enhancia_flashvsrplus/`. Upstream's generic MP4 inference CLI/Python API and the `base`/`v1`
+presets remain upstream research interfaces, outside this worker contract. `dvd_upscale.py` has
+been replaced by the `enhancia-flashvsrplus upscale` CLI; there is no legacy overwrite path or
+`--overwrite` option. There is no upstream sync policy.
 
-<p>
-  <a href="#installation">Installation</a> ·
-  <a href="#model-files">Model files</a> ·
-  <a href="#command-line-inference">Run inference</a> ·
-  <a href="#python-api">Python API</a>
-</p>
-
-</div>
-
-**Your star means a lot for us to develop this project!** :star:
-## Overview
-
-[![FlashVSR+ teaser: visual comparisons and inference performance](assets/teaser.png)](assets/teaser.pdf)
-
-**FlashVSR+** is an efficient one-step diffusion framework for high-quality video super-resolution, enabling **spatially untiled 4K inference on a single 24GB RTX 4090 GPU**.
-
-FlashVSR+ introduces two key innovations:
-
-- **Hybrid Attention:** Exploits spatial and temporal attention locality while retaining sparse global interactions, achieving up to **2× DiT acceleration** and **45% lower peak memory**.
-- **Reward-Yield Distribution Matching Distillation (RY-DMD):** Enables preference alignment with black-box rewards without differentiating through the reward model, improving perceptual quality and generalizing to text-to-image generation.
-
-We release the inference code, pretrained models, and training dataset to facilitate further research and applications.
-
-## Highlights
-
-- **Three presets:** run Turbo, Base, or V1 through the same CLI and Python API. V1 uses the same inference configuration as Base with its own checkpoints.
-- **Large-motion support:** lower `--temporal-compression` from `4` (default) to `2` or `1` to better preserve motion details in videos with large motion.
-- **Long-video option:** a numeric `--decode-every` reads and writes video in segments; the default `auto` mode loads the full input.
-- **Attention backends:** use Block Sparse Attention, the included Triton operator, or PyTorch SDPA.
-
-## Third-Party Integrations
-
-We appreciate the community's efforts to extend and optimize FlashVSR+:
-
-- **[fal.ai](https://fal.ai/models/openimaginglab/flashvsr-plus)** — Online inference API.
-- **[FlashVSR+ ComfyUI](https://huggingface.co/t8star/Flashvsr-Plus-Comfy)** — Community ComfyUI integration.
-- **[FlashVSRPlusTiledUpscaleVideo](https://comfy.icu/node/FlashVSRPlusTiledUpscaleVideo)** — ComfyUI video upscaling node.
-- **[RTX 5090 Performance Optimization](https://github.com/OpenImagingLab/FlashVSR_Plus/pull/3)** — Community-contributed inference optimizations by [5andr0](https://github.com/5andr0), reducing CPU transfers and improving buffer management.
-
-**Disclaimer:** These community contributions have not been officially tested or verified by our team. We sincerely thank all contributors for their valuable work!
-
-## Requirements
-
-- Linux
-- NVIDIA GPU with CUDA
-- Conda/Miniconda or Python `venv`
-- Python 3.10
-- Input height and width must both be divisible by 128
-
-The released inference pipeline is CUDA-only and does not support CPU inference.
-
-## Installation
-
-### 1. Create the environment
-
-#### Option A: Conda (recommended)
+## Run the worker
 
 ```bash
-conda create -n flashvsr_plus python=3.10 -y
-conda activate flashvsr_plus
-
-pip install -r requirements.txt
-pip install -e . --no-deps
+docker build -t enhancia-flashvsrplus .
+docker run --gpus all -p 8080:8080 \
+  -v /path/to/movies:/input:ro \
+  -v /path/to/results:/output \
+  -v flashvsrplus-state:/state \
+  enhancia-flashvsrplus
 ```
 
-The editable installation exposes the `flashvsr_plus` Python package and keeps
-the `python -m inference.run_stream` command available.
+The image contains the code, pinned Python/PyTorch CUDA environment, `ffmpeg`, `mkvtoolnix` /
+`SvtAv1EncApp`, FlashVSR+ Turbo weights, the prompt tensor and bundled grav1synth grain presets. It
+needs no network access at runtime. An NVIDIA GPU is required, with a **24 GB VRAM target** for
+fully supported 4x/4K operation (RTX 4090 / 24 GB class tested); lower-VRAM GPUs are best-effort and
+unsupported, and there is no CPU fallback. Host RAM should accommodate the roughly 23 GiB observed
+peak (32 GiB or more recommended). Model memory and workflow buffers are released whenever no job
+is actively upscaling.
 
-`--no-deps` is intentional. It prevents the package installation from modifying an existing PyTorch/CUDA environment.
+Defaults: API on `0.0.0.0:8080`; inputs under `/input` (read-only); outputs under `/output`; SQLite
+database, completed chunk checkpoints and transient work files under `/state` (a local persistent
+Docker volume, not a network filesystem). Chunking defaults to 60 seconds of source per chunk with a
+128-frame lead-in; both are configurable for the worker and direct CLI.
 
-#### Option B: Python `venv`
+Docker build assumptions:
 
-The project also works in a standard Python 3.10 virtual environment. It uses
-the host NVIDIA driver/CUDA runtime.
+- FlashVSR+ Turbo weights are downloaded into the image during build from Hugging Face
+  `ruchangyao/FlashVSR_plus` at pinned revision
+  `46b79520946ac67dec94d1566490690953c7debc`, verified against SHA-256 checksums for
+  `TCDecoder.ckpt`, `turbo/dit.safetensors` and `turbo/lq_proj_in.safetensors`.
+- `prompt_tensor/posi_prompt.pth` is tracked in the repository and verified during build.
+- `ffmpeg` and `mkvtoolnix` come from Ubuntu `apt` packages. `SvtAv1EncApp` is built from the pinned
+  upstream SVT-AV1 `v4.3.0` source archive (SHA-256
+  `687da7bc19b7f1bc8a18325d4ce2a468ecb41e3e59a807a5bd3393c537c95363`) and is used for both grain
+  and no-grain AV1 encoding; Ubuntu 24.04's `svt-av1` package is too old for the required
+  `--fgs-table`/variance-boost behavior and FGS table seeds. SVT-AV1 4.3 honors per-chunk FGS seeds.
+- Python dependencies are pinned in `requirements.txt` for Python 3.12 with the CUDA 12.6 PyTorch
+  build and installed from the official PyPI and PyTorch indexes. The bundled FlashVSR Triton
+  attention operator under `operators/flashvsr_attn/` is installed during the build; PyTorch SDPA is
+  the fallback. Block-Sparse-Attention CUDA extensions are not built or required.
+
+## Control API
 
 ```bash
-python3.10 -m venv .venv
-source .venv/bin/activate
+curl http://localhost:8080/health
 
-python -m pip install --upgrade pip setuptools wheel
-python -m pip install -r requirements.txt
-python -m pip install -e . --no-deps
+curl -X POST http://localhost:8080/jobs \
+  -H 'Content-Type: application/json' \
+  -d '{"input":"/input/movie.mkv","options":{"mode":"4x-3x"}}'
+
+curl http://localhost:8080/jobs
+curl http://localhost:8080/jobs/<job-id>
+curl -X POST http://localhost:8080/jobs/<job-id>/pause
+curl -X POST http://localhost:8080/jobs/<job-id>/resume
+curl -X POST http://localhost:8080/jobs/<job-id>/cancel
+curl -X DELETE http://localhost:8080/jobs/<job-id>
 ```
 
-After either setup, activate the environment before installing an optional
-attention backend or running inference.
+A job writes `/output/<input stem> - Upscaled.mkv` by default. `options` is required and must
+include `mode`:
 
-### 2. Install an attention backend
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `mode` | **required** | Output mode: `2x`, `4x`, `4x-2x` or `4x-3x`. |
+| `grain_preset` | `Classic35` | Bundled AV1 FGS preset name (case-insensitive); `None` disables grain. |
+| `input_pixels` | `native` | Initial service supports `native` only: storage active pixels are fed directly to the model without a pre-model display-SAR resample. `square` is deferred and rejected as unsupported. |
 
-FlashVSR+ supports two optimized sparse-attention backends:
+Unknown job IDs return `404`, invalid state transitions return `409`, and malformed
+payloads/options/paths return `400`. See `REQUIREMENTS.md` for the full job record and media
+behaviour contract.
 
-1. **Block Sparse Attention (BSA)** from MIT Han Lab — recommended for NVIDIA data-center GPUs such as **A100, H100, and H200**, where the optimized CUDA operator is supported.
-2. **FlashVSR Triton Attention** — our custom Triton implementation, compatible with a wide range of NVIDIA GPUs, including **RTX 4090, A100, H100, and H200**. It is particularly recommended for **RTX 4090** and other consumer GPUs where BSA may be unavailable.
+### Thin API client
 
-PyTorch SDPA is also available as a fallback.
-
-The automatic backend priority is:
-
-```text
-BSA → FlashVSR Triton → PyTorch SDPA
-```
-
-Only one optimized backend needs to be installed.
-
-#### Option A: Block Sparse Attention (recommended)
-
-Clone the official Block-Sparse-Attention repository:
+The image ships `enhancia-flashvsrplus`, a thin JSON client for the local API:
 
 ```bash
-cd operators
-git clone https://github.com/mit-han-lab/Block-Sparse-Attention.git
+enhancia-flashvsrplus --url http://127.0.0.1:8080 submit "/input/movie.mkv" --mode 4x-3x
+enhancia-flashvsrplus list
+enhancia-flashvsrplus status <job-id>
+enhancia-flashvsrplus pause <job-id>
+enhancia-flashvsrplus resume <job-id>
+enhancia-flashvsrplus cancel <job-id>
+enhancia-flashvsrplus delete <job-id>
 ```
 
-Then follow the installation instructions in the official BSA repository to build and install the CUDA extension.
+`python3 -m enhancia_flashvsrplus serve` starts the worker and API (the container default).
 
-BSA requires a working CUDA compilation toolchain, including `nvcc`.
+## Direct CLI (no container or API)
 
-After installation, FlashVSR+ will automatically use BSA when it is available and compatible with the current GPU.
-
-#### Option B: FlashVSR Triton Attention
-
-Our Triton backend depends on FlashAttention utilities. Install FlashAttention first:
+The same engine is available locally without a worker or `/state` service:
 
 ```bash
-pip install flash-attn==2.7.4.post1 --no-build-isolation
+python3 -m enhancia_flashvsrplus upscale "/path/to/input.mkv" \
+  -o "/path/to/output.mkv" --mode 4x-3x --grain-preset Classic35 --input-pixels native
 ```
 
-Then install the FlashVSR Triton operator:
+- `--mode` is required; there is no default mode.
+- Output defaults to `<input stem> - Upscaled.mkv` beside the input; an existing output is never
+  overwritten and `--overwrite` does not exist.
+- Completed chunks are kept in a hidden `.<output stem>.flashvsrplus/` work directory beside the
+  output and reused after interruption; delete that directory to start over.
+- `--grain-preset None` disables grain. `--chunk-seconds` and `--lead-in-frames` override the
+  configured chunk duration and lead-in.
+- Media behaviour matches the worker: geometry detection, fixed full-canvas output, native storage
+  active-pixel input, Turbo optimized path, AV1 encoding settings, stream/metadata preservation,
+  verification before atomic publish and never-overwrite safety.
+
+On a development machine without a GPU-enabled default Python, the CLI can re-exec through
+`FLASHVSRPLUS_PYTHON` or a repository `.venv/bin/python` when present.
+
+### Configuration
+
+Container paths match the mounts above. Environment overrides:
+
+| Variable | Default |
+| --- | --- |
+| `WORKER_HOST`, `WORKER_PORT` | `0.0.0.0`, `8080` |
+| `WORKER_URL` | `http://127.0.0.1:8080` (CLI client) |
+| `WORKER_INPUT_DIR`, `WORKER_OUTPUT_DIR`, `WORKER_STATE_DIR` | `/input`, `/output`, `/state` |
+| `FLASHVSRPLUS_MODEL_ROOT` | repository root containing `ckpts/` and `prompt_tensor/` |
+| `FLASHVSRPLUS_GRAIN_DIR` | `grain_presets/grav1synth` |
+| `FLASHVSRPLUS_CACHE_DIR` | `.cache` locally, `/state/cache` in the container |
+| `FLASHVSRPLUS_PYTHON` | optional interpreter used by CLI re-exec (otherwise `.venv/bin/python`) |
+| `FLASHVSRPLUS_DEVICE` | `cuda:0` |
+| `FLASHVSRPLUS_CHUNK_SECONDS`, `FLASHVSRPLUS_LEAD_IN_FRAMES` | `60`, `128` |
+
+## Output modes and media behaviour
+
+- Fixed full output canvas: `2x` and `4x-2x` produce 2048×1152, `4x-3x` produces 3072×1728, and
+  `4x` produces 4096×2304. The detected active picture is fitted into the full canvas; static black
+  bars are excluded from model computation and restored as clean black bars.
+- Automatic geometry uses the validated FlashVSR luma sampling rules: standard cinematic letterbox
+  with active aspect 2.05–2.55 uses the centered `16:7` crop, other letterbox/pillarbox sources use
+  even-aligned detected bounds, and a source with no usable bars uses the full display frame.
+- Native storage input: the active crop is mapped from display geometry to storage pixels and
+  resized once to the model grid, then display-SAR desqueeze happens once in the final AV1 scaling
+  chain. The local working-resolution layout keeps the `11/16` width model-layout factor; 4x model
+  grids use 256-multiple dimensions and the half-size 2x grid uses 128-multiple dimensions. This is
+  a local layout choice, not a FlashVSR+ model requirement.
+- Turbo optimized path only: BF16 inference, hosted FlashVSR sparse attention via the bundled Triton
+  operator with PyTorch SDPA fallback (no BSA), TinyDecoder channels-last, GPU wavelet color
+  correction, temporal compression 4, `decode_every=64`.
+- Fixed AV1 encoding: one `yuv420p10le` video stream, BT.709 limited-range tags, matching source
+  frame count and nominal frame rate, SVT-AV1 preset 3, CRF 32, `tune=0`, variance boost enabled.
+- Film grain synthesis is enabled by default with the fixed grav1synth `Classic35` preset. Other
+  bundled presets can be selected case-insensitively, or `None` disables grain. Each chunk uses the
+  preset's steady-state final segment with a deterministic nonzero seed advanced consistently across
+  chunk boundaries; the preset and table hash are part of the resume identity (`grain_presets/grav1synth/`
+  contains the MIT-licensed presets, license and notice).
+- All non-video streams are copied bit-for-bit in original order, preserving language, titles,
+  default/forced flags, audio codecs and subtitles. Chapters, attachments and tags are preserved;
+  source video timing offsets are honored.
+- Before publishing, staged output is verified for AV1 10-bit format, expected dimensions, frame
+  count, frame rate, BT.709 limited-range colour tags, preserved non-video streams/metadata and film
+  grain parameters when grain is enabled. Failure publishes nothing and leaves any existing
+  destination untouched.
+- No automatic deinterlacing, frame-rate conversion or pre-cleaning/denoising is part of this
+  contract.
+
+## Tests and fixtures
+
+Default code tests are CPU-only, deterministic, offline after dependencies, and use temporary
+directories:
 
 ```bash
-pip install -e operators/flashvsr_attn --no-build-isolation --no-deps
+python3 -m pip install -r requirements-test.txt
+python3 -m unittest discover -s tests -t . -v
 ```
 
-Unlike BSA, the Triton backend does not compile a custom CUDA extension with `nvcc`.
+They cover geometry/native storage mapping/layout math, grain presets and chunk seeds, submission
+validation (including deferred `square` rejection), SQLite persistence, FIFO worker
+lifecycle/pause/resume/cancel/recovery, HTTP API and CLI paths, atomic never-overwrite publishing,
+chunk-resume manifests/chunk hashes and stale grain cleanup, keyframe seek, metadata verification, and fixture
+fetch HTTP/checksum verification with stubbed execution.
 
-If neither optimized backend is available, FlashVSR+ falls back to PyTorch SDPA.
-
-To explicitly force SDPA:
+Real GPU media regression tests are opt-in and must be run locally on a GPU-enabled machine before
+publishing a release (or on an optional self-hosted runner). Standard GitHub-hosted runners have no
+GPU. The machine needs a CUDA GPU, PyTorch/torch dependencies from `requirements.txt`,
+`ffmpeg`/`ffprobe`, `mkvmerge`/`mkvextract`, a compatible `SvtAv1EncApp`, the pinned weights under `ckpts/` and
+`prompt_tensor/`, and the pinned fixtures:
 
 ```bash
-python -m inference.run_stream ... --hardware-profile generic
+python3 scripts/fetch_fixtures.py
+FLASHVSRPLUS_MEDIA_TESTS=1 python3 -m unittest tests.test_media_regression -v
 ```
 
-You can also explicitly select an attention backend using `--attn-kernel`. If the requested backend is unavailable, inference will fail early instead of silently switching implementations.
+Fixtures default to `.cache/fixtures` (or `FLASHVSRPLUS_FIXTURE_DIR`); `scripts/fetch_fixtures.py`
+uses the same environment default and accepts `--dest DIR`, `--asset NAME` and `--check` (offline
+verification). The curated clips are stored as pinned GitHub Release assets on tag `fixtures-v1`
+(currently hosted on the `erat-verbum/enhancia-realviformer` release); URLs, sizes and SHA-256
+checksums are recorded in [`tests/fixtures/manifest.json`](tests/fixtures/manifest.json). The helper
+fetches only requested assets and verifies checksums. GitHub Actions artifacts are never the source
+of truth for fixtures or weights.
 
-## Model Files
+The GPU suite covers real CLI and worker API jobs, anamorphic native storage-pixel input,
+letterboxed/pillarboxed/full-frame sources, all four modes, default grain and `None`, grain seed
+continuity across chunks, pause/resume/shutdown chunk reuse, bit-for-bit non-video stream and
+attachment preservation, forced/default flags, chapters and Unicode tags, strict publish safety and
+decoded-frame PSNR/SSIM against pinned thresholds.
 
-Download the Turbo and Base model weights from
-[ruchangyao/FlashVSR_plus on Hugging Face](https://huggingface.co/ruchangyao/FlashVSR_plus/tree/main).
+## Development and releases
 
-For the `v1` preset, download the weights separately from
-[JunhaoZhuang/FlashVSR-v1.1 on Hugging Face](https://huggingface.co/JunhaoZhuang/FlashVSR-v1.1).
-Place `dit.safetensors` and `lq_proj_in.safetensors` in `ckpts/v1/`.
+CI runs default code tests and a non-pushing Docker build on every pull request and push. For a
+versioned release (tag beginning with `v`, e.g. `v1.2.3`), run the local GPU media regression suite
+at the release commit first (a draft release does not trigger workflows until published), then
+publish. The release workflow reruns default tests, builds and pushes
+`ghcr.io/<owner>/enhancia-flashvsrplus` with the release tag (`v1.2.3`), bare semver (`1.2.3`), and
+`latest` for stable releases using the workflow's `GITHUB_TOKEN` with `packages: write`, then adds
+the image references and version to the release notes. Asset-only release tags (`weights-v1`,
+`fixtures-v1`) do not trigger image publishing.
 
-After downloading, arrange the files under the repository root as shown below.
-Keep the Turbo, Base, and V1 checkpoints in their respective directories; all
-presets share `TCDecoder.ckpt`.
+## Layout
 
-```text
-ckpts/
-├── turbo/
-│   ├── dit.safetensors
-│   └── lq_proj_in.safetensors
-├── base/
-│   ├── dit.safetensors
-│   └── lq_proj_in.safetensors
-├── v1/
-│   ├── dit.safetensors
-│   └── lq_proj_in.safetensors
-├── TCDecoder.ckpt
-└── Wan2.1_VAE.pth          # only required when using the VAE decoder
-
-prompt_tensor/
-└── posi_prompt.pth
+```
+enhancia_flashvsrplus/
+  api.py          HTTP control API (stdlib ThreadingHTTPServer)
+  cli.py          worker server, direct local upscale and thin API client
+  config.py       environment/container paths
+  control.py      cooperative pause/cancel/shutdown flags
+  converter.py    worker adapter for one persisted job
+  errors.py       domain validation/conflict/not-found errors
+  checkpoints.py  resumable chunk manifest and hash-checked completed chunks
+  frames.py       ffmpeg storage-crop decode, one-pass resize, keyframe seek and prefetch
+  grain.py        grav1synth preset parsing and chunk grain tables
+  jobs.py         single-worker FIFO manager and startup recovery
+  jobspec.py      payload/path/option validation and defaults
+  media.py        ffprobe metadata, luma geometry, native storage crop and layout math
+  model.py        FlashVSR+ Turbo runtime loading/release and streaming inference
+  pipeline.py     shared resumable upscale/mux/verify/publish engine
+  progress.py     terminal timeline and progress callback
+  store.py        SQLite WAL job store and per-job paths
+  utils.py        atomic JSON/file publishing helpers
+  writer.py       streaming SVT-AV1 chunk encoder
+inference/        upstream FlashVSR+ inference pipeline and presets
+models/           upstream DiT, attention, conditioning and VAE code
+model_io/         upstream checkpoint loading helpers
+flashvsr_plus/    upstream public package namespace
+operators/        bundled FlashVSR Triton sparse-attention operator
+prompt_tensor/    released context tensor
+grain_presets/    vendored MIT grav1synth presets, license and notice
+tests/            unittest suites and fixture manifest
+scripts/          fixture fetch helper
+Dockerfile        CUDA/Ubuntu image build with pinned dependencies and verified weights/encoders
+.github/workflows/  CI build/tests and release image publishing
 ```
 
-The default streaming pipeline uses `TCDecoder.ckpt`.
+## License and third-party notices
 
-`prompt_tensor/posi_prompt.pth` is included in this code repository. Keep it at
-the path shown above when using the default presets.
-
-`Wan2.1_VAE.pth` is only required when using the VAE decoder through the unified Python API or `inference.cli`.
-
-## Command-Line Inference
-
-Run from the repository root after installing dependencies and placing the
-checkpoints under `ckpts/`.
-
-### Turbo
-
-```bash
-python -m inference.run_stream \
-    --input examples/case_0.mp4 \
-    --mode turbo \
-    --output outputs/case_0_turbo.mp4 \
-    --height 2048 \
-    --width 3840
-```
-
-### Base
-
-```bash
-python -m inference.run_stream \
-    --input examples/case_1.mp4 \
-    --mode base \
-    --output outputs/case_1_base.mp4 \
-    --height 1024 \
-    --width 1920
-```
-
-### V1
-
-V1 uses the same inference configuration as Base and loads weights from
-`ckpts/v1/`.
-
-```bash
-python -m inference.run_stream \
-    --input examples/case_1.mp4 \
-    --mode v1 \
-    --output outputs/case_1_v1.mp4 \
-    --height 1024 \
-    --width 1920
-```
-
-### Incremental input and decoding
-
-```bash
-python -m inference.run_stream \
-    --input examples/case_2.mp4 \
-    --mode turbo \
-    --output outputs/case_2_turbo.mp4 \
-    --height 2176 \
-    --width 3840 \
-    --decode-every 28
-```
-
-`--decode-every` takes a positive multiple of 4. Smaller values reduce the number of frames held for each decoding segment. Without this option, the default `auto` mode loads the full input video before inference.
-
-Both `height` and `width` must be divisible by 128.
-
-The CLI center-crops and resizes the input, then writes an H.264 MP4. It keeps the input FPS and audio stream when present. Incomplete temporal groups are padded internally and cropped back to the original frame count.
-
-### Temporal compression
-
-`--temporal-compression` controls the effective number of input frames per VAE latent frame: `4` (default), `2`, or `1`. For videos with large motion, use `2` or `1` to better preserve motion details, at the cost of increased inference time. We recommend `4` for most videos, and `2` or `1` for large-motion videos.
-
-## CLI Options
-
-| Option | Default | Description |
-|---|---:|---|
-| `--mode {turbo,base,v1}` | `turbo` | Select the model preset. |
-| `--input PATH` | required | Input video path. |
-| `--output PATH` | required | Output MP4 path. |
-| `--height N` | required | Output height. Must be divisible by 128. |
-| `--width N` | required | Output width. Must be divisible by 128. |
-| `--max-frames N` | all | Maximum number of decoded input frames. |
-| `--cache-offload-mode {auto,never,always}` | `auto` | KV-cache residency policy. |
-| `--decode-every N` | `auto` | Read and decode in segments. N must be a positive multiple of 4; `auto` loads the full input. |
-| `--temporal-compression {1,2,4}` | `4` | Input frames per latent frame. Use `2` or `1` for large motion, with higher inference cost. |
-| `--cf` | off | Enable low-frequency color correction. |
-
-For all available options, run `python -m inference.run_stream --help`.
-
-<details>
-<summary>Advanced options</summary>
-
-| Option | Default | Description |
-|---|---:|---|
-| `--seed N` | `1` | Latent initialization seed. |
-| `--device DEVICE` | `cuda:0` | CUDA device used for inference. |
-| `--ckpt-dir PATH` | preset path | Override the checkpoint directory for the selected model. |
-| `--hardware-profile {auto,generic}` | `auto` | `auto` enables optimized kernels; `generic` forces PyTorch SDPA. |
-| `--attn-kernel NAME` | `auto` | Stream attention backend: `auto`, `sdpa`, `block_sparse`, or `triton_block_sparse`. FlashAttention 2/3 cannot represent the required causal/sparse block masks. |
-| `--tiny-decoder-mode {auto,serial,parallel}` | `auto` | TinyDecoder execution strategy. Serial mode uses less workspace memory. |
-| `--serial-tiny-decoder` | off | Shorthand for serial TinyDecoder execution. |
-| `--tiny-decoder-channels-last/--no-tiny-decoder-channels-last` | on | Use channels-last BF16 convolution storage. |
-| `--color-correction/--no-color-correction` | off | Enable or disable low-frequency color correction; `--cf` enables it. |
-| `--color-correction-levels N` | `5` | Wavelet color-correction levels. |
-| `--color-correction-chunk-size N` | `16` | Frames processed per color-correction chunk. |
-| `--offload-original-cache` | off | Offload selected original-attention KV caches to host memory. |
-| `--temporal-merge {gaussian,first}` | `gaussian` | Strategy for merging repeated frames at temporal compression 1 or 2. |
-| `--temporal-gaussian-sigma N` | `1.0` | Gaussian sigma used for temporal merging. |
-| `--video-preset NAME` | `veryfast` | x264 encoding preset, from `ultrafast` to `slow`. |
-
-</details>
-
-## DVD MKV Upscaling Script
-
-`dvd_upscale.py` at the repository root upscales a ripped-DVD MKV (or clip) with
-the optimized Turbo path and writes an AV1-in-MKV result next to the input by
-default:
-
-```bash
-.venv/bin/python dvd_upscale.py "/path/to/dvd.mkv" --mode 4x
-# -> /path/to/dvd_flashvsrplus_upscale_4x.mkv
-```
-
-Modes are `2x` -> `2048x1152`, `4x` -> `4096x2304`, `4x-2x` (4x model then
-Lanczos downscale to 2x) -> `2048x1152`, and `4x-3x` (4x model then Lanczos
-downscale to 3x) -> `3072x1728`. Use `-o PATH` (file or directory) to choose
-another destination. The script detects anamorphic SAR/letterbox geometry,
-uses Turbo BF16/Triton with TinyDecoder/channels-last and KV-cache reuse,
-applies chunked GPU wavelet color correction, and pipes model segments directly
-into a streaming AV1 encode (preset 3, CRF 32,
-`tune=0:enable-variance-boost=1`, 10-bit BT.709 limited-range tagged).
-By default it also embeds a fixed AV1 Film Grain Synthesis table selected from
-the grav1synth film-preset library: **`Classic35`** (Fujifilm Eterna 250D).
-`mkvmerge` copies all original non-video tracks, subtitles, chapters,
-attachments, and tags into the final MKV. Input decode/resize is prefetched in
-a bounded background worker and carried as compact uint8 frames until exact
-GPU normalization, GPU color correction streams directly into an asynchronous
-bounded AV1 writer so inference overlaps encoding. Live progress shows elapsed
-time, ETA, current timeline stage, and stage FPS.
-
-Encoding is resumable in fixed-duration chunks (default 300 seconds, controlled
-by `--chunk-seconds`). Completed AV1 chunks and their manifest are stored in a
-hidden `.<output-stem>.flashvsrplus_work` directory next to the output; if a run
-is interrupted, rerun the same command to skip completed chunks and continue
-from the next boundary (with `--lead-in-frames` warm-up context, default 128). Each chunk uses a deterministic distinct noise seed derived from the base seed and chunk start frame, so chunks do not reuse the same noise-latent pattern.
-Use `--restart` to discard saved chunks and start over, or `--keep-temp` to keep
-the chunk directory after success. The work directory is removed automatically
-after the final remux and verification succeed.
-
-### AV1 film grain presets
-
-`--grain-preset NAME` selects the fixed grav1synth AV1 FGS table embedded in
-the final AV1 stream (default `Classic35`, the 35mm Fujifilm Eterna 250D
-preset). Valid names are `Classic35`, `Classic35-1/-2/-3`, `Modern35`,
-`Modern35-1/-2/-3`, `16mm`, `16mm-1/-2/-3`, `Super8`, and `MaxMid`
-(case-insensitive; `-1/-2/-3` select the other film-stock variants listed in
-`grain_presets/grav1synth/NOTICE.md`). Pass **`--grain-preset None`** to disable
-film grain synthesis entirely. The unmodified MIT-licensed grav1synth table
-files and license live under `grain_presets/grav1synth/`.
-
-When grain is enabled the encoder stage runs ffmpeg preprocessing -> 10-bit Y4M
--> `SvtAv1EncApp --film-grain 1 --fgs-table <chunk table>` (requires
-`SvtAv1EncApp` on `PATH`) -> ffmpeg IVF-to-Matroska remux. grav1synth presets are
-multi-segment tables sampled over ~10 s; for long-film, resumable chunked
-encoding the steady-state final infinite segment is exported as a single-segment
-table per chunk, with a deterministic nonzero initial seed advanced across the
-film. The preset/hash is part of the resume manifest, so changing
-`--grain-preset` requires `--restart`; grain metadata and decoder synthesis are
-checked during final verification. With `--grain-preset None` the original
-single-process `ffmpeg/libsvtav1` path is used.
-
-## Attention Backend Examples
-
-Force BSA:
-
-```bash
-python -m inference.run_stream ... \
-    --attn-kernel block_sparse
-```
-
-Force the FlashVSR Triton backend:
-
-```bash
-python -m inference.run_stream ... \
-    --attn-kernel triton_block_sparse
-```
-
-Force the portable PyTorch SDPA implementation:
-
-```bash
-python -m inference.run_stream ... \
-    --hardware-profile generic
-```
-
-## Python API
-
-Run this example from the repository root with the model files in place.
-
-```python
-from pathlib import Path
-
-from inference import InferenceRequest, build_inference_pipeline
-from inference.presets import model_paths_for_mode, stream_config_for_mode
-
-config = stream_config_for_mode("turbo", device="cuda:0")
-paths = model_paths_for_mode(Path.cwd(), "turbo")
-pipeline = build_inference_pipeline(config, paths)
-
-result = pipeline.infer(
-    InferenceRequest(
-        input_path="input.mp4",
-        output_path="outputs/restored.mp4",
-        height=384,
-        width=768,
-    )
-)
-```
-
-The same public API is also exposed through the stable package namespace:
-
-```python
-from flashvsr_plus import InferenceRequest, build_inference_pipeline
-```
-
-Tensor inputs must have one of the following shapes:
-
-```text
-[1, 3, F, H, W]
-[1, F, 3, H, W]
-```
-
-Input values should use the model's `[-1, 1]` range.
-
-The context tensor can either be supplied for each request or loaded from the model bundle.
-
-## Repository Layout
-
-```text
-inference/       CLI, inference pipeline, preprocessing, and decoding
-models/          DiT, attention, conditioning, and VAE implementations
-model_io/        checkpoint loading and key normalization
-operators/       optional attention operators
-prompt_tensor/   released context tensor
-ckpts/           local model weights
-```
-
-## Citation
-
-```bibtex
-@misc{yao2026flashvsrefficientvideosuperresolution,
-      title={FlashVSR+: Efficient Video Super-Resolution via Hybrid Attention and Reward-Yield Distribution Matching}, 
-      author={Ruchang Yao and Shi Guo and Junhao Zhuang and Mingde Yao and Xin Cai and Jiahao Zhan and Bin Fu and Xinyuan Chen and Yu Qiao and Tianfan Xue},
-      year={2026},
-      eprint={2610.17552},
-      archivePrefix={arXiv},
-      primaryClass={cs.CV},
-      url={https://arxiv.org/abs/2610.17552}, 
-}
-
-@article{zhuang2025flashvsr,
-  title={FlashVSR: Towards Real-Time Diffusion-Based Streaming Video Super-Resolution},
-  author={Zhuang, Junhao and Guo, Shi and Cai, Xin and Li, Xiaohui and Liu, Yihao and Yuan, Chun and Xue, Tianfan},
-  journal={arXiv preprint arXiv:2510.12747},
-  year={2025}
-}
-```
-
-## Star History
-
-<a href="https://www.star-history.com/?repos=OpenImagingLab%2FFlashVSR_Plus&type=date&legend=top-left">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=OpenImagingLab/FlashVSR_Plus&type=date&theme=dark&legend=top-left" />
-    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=OpenImagingLab/FlashVSR_Plus&type=date&legend=top-left" />
-    <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=OpenImagingLab/FlashVSR_Plus&type=date&legend=top-left" />
-  </picture>
-</a>
+Repository code is Apache-2.0 (see `LICENSE`); upstream FlashVSR+ code retains its upstream license
+and copyright. The bundled grav1synth grain presets retain their own MIT license and notice under
+`grain_presets/grav1synth/`.

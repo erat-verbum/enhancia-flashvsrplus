@@ -1,13 +1,23 @@
-torch>=2.5,<2.8
-einops>=0.8
-imageio>=2.37
-imageio-ffmpeg>=0.6
-numpy>=2.0
-opencv-python-headless>=4.10
-Pillow>=10.0
-safetensors>=0.5
-tqdm>=4.66
-huggingface_hub>=0.28
-# Baseline fused attention operator. Install with the CUDA/PyTorch combination
-# supported by your machine; PyTorch SDPA remains the fallback for masked sparse
-# attention when this package is unavailable.
+# Runtime Python dependencies pinned for Python 3.12 / CUDA 12.6.
+--extra-index-url https://download.pytorch.org/whl/cu126
+torch==2.7.1+cu126
+triton==3.3.1
+numpy==2.2.6
+einops==0.8.2
+Pillow==12.3.0
+safetensors==0.8.0
+tqdm==4.70.2
+imageio==2.38.0
+imageio-ffmpeg==0.8.2
+opencv-python-headless==5.1.0.95
+
+# Transitive PyTorch/Triton runtime dependencies pinned to avoid floating builds.
+filelock==4.1.0
+fsspec==2026.9.0
+Jinja2==3.1.6
+MarkupSafe==3.0.4
+mpmath==1.3.0
+networkx==3.4.2
+setuptools==84.2.1
+sympy==1.14.0
+typing_extensions==4.16.0

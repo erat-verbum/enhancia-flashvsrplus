@@ -15,8 +15,17 @@ requires-python = ">=3.10"
 # installation when installed by a host application such as ComfyUI.
 dependencies = []
 
+[project.scripts]
+enhancia-flashvsrplus = "enhancia_flashvsrplus.cli:entrypoint"
+
 [tool.setuptools.packages.find]
-include = ["inference*", "model_io*", "models*", "flashvsr_plus*"]
+include = [
+    "inference*",
+    "model_io*",
+    "models*",
+    "flashvsr_plus*",
+    "enhancia_flashvsrplus*",
+]
 
 [tool.setuptools.package-data]
 flashvsr_plus = ["py.typed"]

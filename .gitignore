@@ -1,10 +1,34 @@
+# Local runtime artifacts, outputs and third-party media/weights
+/OPTIMIZATION_BACKLOG.md
+/.cache/
+/outputs/
+/ckpts/*
+!/ckpts/.gitkeep
+/state/
+/input/
+/output/
+/examples/mp4/
+.*.flashvsrplus/
+/scripts/*
+!/scripts/fetch_fixtures.py
+
+# Local fixture downloads if pointed at another directory
+/tests/fixtures/*.mkv
+
+# Python
 __pycache__/
 *.py[cod]
-.pytest_cache/
 .venv/
-ckpts/*
-!ckpts/.gitkeep
-outputs/
-tests/
-operators/Block-Sparse-Attention
-*.egg-info
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+# Local environment and editor files
+.env
+.DS_Store
+.idea/
+.vscode/
