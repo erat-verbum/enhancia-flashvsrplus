@@ -15,6 +15,7 @@ via --grain-preset NAME, or disable grain with --grain-preset None.
 
 Usage:
     .venv/bin/python dvd_upscale.py INPUT.mkv --mode 4x
+    .venv/bin/python dvd_upscale.py INPUT.mkv --mode 4x-3x
     .venv/bin/python dvd_upscale.py INPUT.mkv --mode 4x --grain-preset Classic35-1
     .venv/bin/python dvd_upscale.py INPUT.mkv --mode 4x --grain-preset None
 """
@@ -50,11 +51,13 @@ MODE_SUFFIX = {
     "2x": "_flashvsrplus_upscale_2x",
     "4x": "_flashvsrplus_upscale_4x",
     "4x-2x": "_flashvsrplus_upscale_4x-2x",
+    "4x-3x": "_flashvsrplus_upscale_4x-3x",
 }
 MODE_OUTPUT_CANVAS = {
     "2x": (2048, 1152),
     "4x": (4096, 2304),
     "4x-2x": (2048, 1152),
+    "4x-3x": (3072, 1728),
 }
 FULL_CANVAS_4X = (4096, 2304)
 GRAIN_PRESET_DIR = ROOT / "grain_presets" / "grav1synth"
@@ -687,6 +690,17 @@ def build_layout(mode: str, geom: Geometry) -> Layout:
         )
         dst_active_w, dst_active_h = active_w4, active_h4
         dst_pad_x, dst_pad_y = pad_x4, pad_y4
+    elif mode == "4x-3x":
+        # 4x model -> 4x canvas active geometry -> 3x canvas.
+        active_w3, active_h3 = active_w4 * 3 // 4, active_h4 * 3 // 4
+        pad_x3, pad_y3 = pad_x4 * 3 // 4, pad_y4 * 3 // 4
+        chain = (
+            f"scale={active_w4}:{active_h4}:flags=lanczos,"
+            f"scale={active_w3}:{active_h3}:flags=lanczos,"
+            + pad_filter(output_w, output_h, pad_x3, pad_y3)
+        )
+        dst_active_w, dst_active_h = active_w3, active_h3
+        dst_pad_x, dst_pad_y = pad_x3, pad_y3
     else:
         # 4x model -> 4x canvas active geometry -> 2x canvas, matching the
         # existing 4x->2x deliverable path.
@@ -2014,7 +2028,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("input", help="Input MKV containing a ripped DVD or clip of one")
     parser.add_argument(
         "--mode", "-m", choices=sorted(MODE_SUFFIX), required=True,
-        help="2x raw, 4x raw, or 4x-2x raw (4x model, Lanczos downscale to 2x)",
+        help="2x raw, 4x raw, 4x-2x raw (4x model, Lanczos downscale to 2x), "
+             "or 4x-3x raw (4x model, Lanczos downscale to 3x)",
     )
     parser.add_argument(
         "-o", "--output", default=None,

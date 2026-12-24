@@ -319,8 +319,9 @@ default:
 # -> /path/to/dvd_flashvsrplus_upscale_4x.mkv
 ```
 
-Modes are `2x` -> `2048x1152`, `4x` -> `4096x2304`, and `4x-2x` (4x model then
-Lanczos downscale) -> `2048x1152`. Use `-o PATH` (file or directory) to choose
+Modes are `2x` -> `2048x1152`, `4x` -> `4096x2304`, `4x-2x` (4x model then
+Lanczos downscale to 2x) -> `2048x1152`, and `4x-3x` (4x model then Lanczos
+downscale to 3x) -> `3072x1728`. Use `-o PATH` (file or directory) to choose
 another destination. The script detects anamorphic SAR/letterbox geometry,
 uses Turbo BF16/Triton with TinyDecoder/channels-last and KV-cache reuse,
 applies chunked GPU wavelet color correction, and pipes model segments directly
