@@ -154,18 +154,22 @@ def mux_output(
 
 
 def _meaningful_tags(tags: dict) -> dict:
-    ignored = {
+    ignored_roots = {
         "encoder", "creation_time", "duration", "number_of_frames",
-        "number_of_bytes", "bps",
+        "number_of_bytes", "bps", "source_id", "_statistics",
     }
-    return {
-        str(key).lower(): str(value)
-        for key, value in (tags or {}).items()
-        if str(key).lower() not in ignored
-        and not str(key).lower().startswith((
-            "_statistics", "duration-", "number_of_frames-",
-        ))
-    }
+    result = {}
+    for key, value in (tags or {}).items():
+        lowered = str(key).lower()
+        root = (
+            "_statistics"
+            if lowered.startswith("_statistics")
+            else lowered.split("-", 1)[0]
+        )
+        if root in ignored_roots:
+            continue
+        result[lowered] = str(value)
+    return result
 
 
 def non_video_metadata(stream_list: list[dict]) -> list[dict]:

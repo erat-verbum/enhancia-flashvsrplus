@@ -1,6 +1,6 @@
 """Worker package for enhancia-flashvsrplus."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 # Keep all regenerated caches in one predictable location (the container points
 # FLASHVSRPLUS_CACHE_DIR at the persistent /state volume).
