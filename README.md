@@ -179,12 +179,14 @@ Container paths match the mounts above. Environment overrides:
   chunk boundaries; the preset and table hash are part of the resume identity (`grain_presets/grav1synth/`
   contains the MIT-licensed presets, license and notice).
 - All non-video streams are copied bit-for-bit in original order, preserving language, titles,
-  default/forced flags, audio codecs and subtitles. Chapters, attachments and tags are preserved;
-  source video timing offsets are honored.
+  default/forced flags, audio codecs and subtitles. Chapters, attachments and tags are preserved
+  (cover-art `attached_pic` images are treated as attachments, not extra video streams); source
+  video timing offsets are honored.
 - Before publishing, staged output is verified for AV1 10-bit format, expected dimensions, frame
-  count, frame rate, BT.709 limited-range colour tags, preserved non-video streams/metadata and film
-  grain parameters when grain is enabled. Failure publishes nothing and leaves any existing
-  destination untouched.
+  count against an independent decoded source frame count from `ffprobe`, frame rate, BT.709
+  limited-range colour tags, preserved non-video streams/metadata and film grain parameters when
+  grain is enabled. Publish fsyncs the staged file and destination directory before reporting
+  completion. Failure publishes nothing and leaves any existing destination untouched.
 - No automatic deinterlacing, frame-rate conversion or pre-cleaning/denoising is part of this
   contract.
 
@@ -198,11 +200,12 @@ python3 -m pip install -r requirements-test.txt
 python3 -m unittest discover -s tests -t . -v
 ```
 
-They cover geometry/native storage mapping/layout math, grain presets and chunk seeds, submission
-validation (including deferred `square` rejection), SQLite persistence, FIFO worker
-lifecycle/pause/suspend/resume/cancel/recovery, HTTP API and CLI paths, atomic never-overwrite publishing,
-chunk-resume manifests/chunk hashes and stale grain cleanup, keyframe seek, metadata verification, and fixture
-fetch HTTP/checksum verification with stubbed execution.
+They cover geometry/native storage mapping/layout math, cover-art/attached-picture media probes,
+independent source frame-count accounting and chunk-boundary edge cases, grain presets and chunk
+seeds, submission validation (including deferred `square` rejection), SQLite persistence, FIFO worker
+lifecycle/pause/suspend/resume/cancel/recovery, HTTP API and CLI paths, fsync-ordered atomic
+never-overwrite publishing, chunk-resume manifests/chunk hashes and stale temp cleanup, keyframe seek,
+metadata verification, and fixture fetch HTTP/checksum verification with stubbed execution.
 
 Real GPU media regression tests are opt-in and must be run locally on a GPU-enabled machine before
 publishing a release (or on an optional self-hosted runner). Standard GitHub-hosted runners have no
@@ -226,19 +229,28 @@ of truth for fixtures or weights.
 The GPU suite covers real CLI and worker API jobs, anamorphic native storage-pixel input,
 letterboxed/pillarboxed/full-frame sources, all four modes, default grain and `None`, grain seed
 continuity across chunks, pause/suspend/resume/shutdown chunk reuse, bit-for-bit non-video stream and
-attachment preservation, forced/default flags, chapters and Unicode tags, strict publish safety and
-decoded-frame PSNR/SSIM against pinned thresholds.
+attachment preservation (including cover-art `attached_pic` attachments), forced/default flags,
+chapters and Unicode tags, strict publish safety and decoded-frame PSNR/SSIM against pinned
+thresholds.
+
+An upstream `WorkerClient` protocol smoke check is available for local release verification with
+the sibling `enhancia` checkout:
+
+```bash
+../enhancia/.venv/bin/python scripts/upstream_worker_client_smoke.py --enhancia-root ../enhancia
+```
 
 ## Development and releases
 
-CI runs default code tests and a non-pushing Docker build on every pull request and push. For a
-versioned release (tag beginning with `v`, e.g. `v1.2.3`), run the local GPU media regression suite
-at the release commit first (a draft release does not trigger workflows until published), then
-publish. The release workflow reruns default tests, builds and pushes
-`ghcr.io/<owner>/enhancia-flashvsrplus` with the release tag (`v1.2.3`), bare semver (`1.2.3`), and
-`latest` for stable releases using the workflow's `GITHUB_TOKEN` with `packages: write`, then adds
-the image references and version to the release notes. Asset-only release tags (`weights-v1`,
-`fixtures-v1`) do not trigger image publishing.
+CI runs default code tests, a non-pushing Docker build and a CPU-only container `/health` smoke
+test on every pull request and push. For a versioned release (tag beginning with `v`, e.g. `v1.2.3`),
+run the local GPU media regression suite at the release commit first (a draft release does not
+trigger workflows until published), then publish. The release workflow reruns default tests, builds
+and pushes `ghcr.io/<owner>/enhancia-flashvsrplus` with the release tag (`v1.2.3`), bare semver
+(`1.2.3`), and `latest` for stable releases using the workflow's `GITHUB_TOKEN` with
+`packages: write`, pulls the published image and verifies its `/health` endpoint, then adds the image
+references and version to the release notes. Asset-only release tags (`weights-v1`, `fixtures-v1`)
+do not trigger image publishing.
 
 ## Layout
 
@@ -270,7 +282,7 @@ operators/        bundled FlashVSR Triton sparse-attention operator
 prompt_tensor/    released context tensor
 grain_presets/    vendored MIT grav1synth presets, license and notice
 tests/            unittest suites and fixture manifest
-scripts/          fixture fetch helper
+scripts/          fixture fetch, container health and upstream WorkerClient smoke helpers
 Dockerfile        CUDA/Ubuntu image build with pinned dependencies and verified weights/encoders
 .github/workflows/  CI build/tests and release image publishing
 ```

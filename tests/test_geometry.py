@@ -271,6 +271,54 @@ class GeometryTests(unittest.TestCase):
                 media_mod.probe_media(path)
         self.assertIn("Expected one video stream", str(ctx.exception))
 
+    def test_count_video_frames_parses_ffprobe_and_rejects_missing_count(self):
+        with mock.patch.object(
+            media_mod, "run_process",
+            return_value=(0, '{"streams":[{"nb_read_frames":"42"}]}', ""),
+        ) as run:
+            count = media_mod.count_video_frames(Path("dummy.mkv"))
+        self.assertEqual(count, 42)
+        cmd = run.call_args.args[0]
+        self.assertIn("-count_frames", cmd)
+        self.assertEqual(cmd[cmd.index("-select_streams") + 1], "V:0")
+        with mock.patch.object(
+            media_mod, "run_process",
+            return_value=(0, '{"streams":[{}]}', ""),
+        ):
+            with self.assertRaises(RuntimeError):
+                media_mod.count_video_frames(Path("dummy.mkv"))
+
+    def test_probe_ignores_attached_picture_video_streams(self):
+        cover = {
+            "index": 0,
+            "codec_type": "video",
+            "codec_name": "mjpeg",
+            "width": 300,
+            "height": 300,
+            "disposition": {"attached_pic": 1, "default": 0, "forced": 0},
+        }
+        main = {
+            "index": 1,
+            "codec_type": "video",
+            "codec_name": "mpeg2video",
+            "width": 720,
+            "height": 576,
+            "sample_aspect_ratio": "1:1",
+            "avg_frame_rate": "25/1",
+            "r_frame_rate": "25/1",
+            "nb_read_packets": "25",
+            "disposition": {"attached_pic": 0, "default": 1, "forced": 0},
+        }
+        data = {
+            "streams": [cover, main],
+            "format": {"duration": "1.0", "size": "1000"},
+        }
+        with mock.patch.object(media_mod, "probe_json", return_value=data):
+            probed = media_mod.probe_media(Path("dummy.mkv"))
+        self.assertEqual((probed.width, probed.height), (720, 576))
+        self.assertEqual(probed.video_index, 1)
+        self.assertEqual(probed.packets, 25)
+
 
 if __name__ == "__main__":
     unittest.main()

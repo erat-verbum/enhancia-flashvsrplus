@@ -92,6 +92,7 @@ class PipelineStubTests(unittest.TestCase):
         self.chunk_start_calls = []
         self.chunk_calls = []
         self.media.source_frames = self.media.packets
+        self.probe_frames = self.media.source_frames
 
         def fake_load(model_root, layout, device, **kwargs):
             self.load_calls.append((model_root, layout, device, kwargs))
@@ -128,6 +129,10 @@ class PipelineStubTests(unittest.TestCase):
 
         self.patches = [
             mock.patch.object(pipeline, "probe_media", return_value=self.media),
+            mock.patch.object(
+                pipeline, "probe_source_frames",
+                side_effect=lambda *a, **k: self.probe_frames,
+            ),
             mock.patch.object(pipeline, "detect_geometry", return_value=self.geom),
             mock.patch.object(pipeline, "build_layout", side_effect=build_layout),
             mock.patch.object(pipeline, "_load_runtime", side_effect=fake_load),
@@ -285,14 +290,31 @@ class PipelineStubTests(unittest.TestCase):
             [(0, 16, 16), (16, 32, 16), (32, 40, 8)],
         )
 
-    def test_source_longer_than_packet_hint_is_not_truncated(self):
+    def test_source_shorter_than_probe_frame_count_fails_instead_of_publishing(self):
+        self.media.packets = 40
+        self.media.source_frames = 37
+        self.probe_frames = 40
+        with self.assertRaises(RuntimeError) as ctx:
+            self.run_pipeline()
+        self.assertIn(
+            "Input decode ended at 37 frames, expected 40", str(ctx.exception)
+        )
+        self.assertFalse(self.output_path.exists())
+        manifest = self.manifest()
+        self.assertFalse(manifest["source_complete"])
+        self.assertEqual(manifest["total_frames"], 32)
+
+    def test_source_longer_than_probe_frame_count_fails_instead_of_truncating(self):
         self.media.packets = 10
         self.media.source_frames = 40
-        result = self.run_pipeline()
-        self.assertEqual(result.outcome, pipeline.RunOutcome.COMPLETED)
-        self.assertEqual(result.frames, 40)
-        self.assertEqual(result.chunks_total, 3)
-        self.assertEqual(self.manifest()["total_frames"], 40)
+        self.probe_frames = 10
+        with self.assertRaises(RuntimeError) as ctx:
+            self.run_pipeline()
+        self.assertIn(
+            "Input decode produced 16 frames, expected 10", str(ctx.exception)
+        )
+        self.assertFalse(self.output_path.exists())
+        self.assertEqual(self.manifest()["chunks"], [])
 
     def test_writer_frame_shortfall_fails_instead_of_ending_source(self):
         def short_inference(runtime, batches, writer, *, chunk_seed,
@@ -377,6 +399,7 @@ class PipelineStubTests(unittest.TestCase):
     def test_exact_chunk_multiple_finishes_without_empty_chunk(self):
         self.media.packets = 32
         self.media.source_frames = 32
+        self.probe_frames = 32
         result = self.run_pipeline()
         self.assertEqual(result.outcome, pipeline.RunOutcome.COMPLETED)
         self.assertEqual(result.frames, 32)
@@ -386,7 +409,25 @@ class PipelineStubTests(unittest.TestCase):
         self.assertEqual(len(manifest["chunks"]), 2)
         self.assertTrue(manifest["source_complete"])
         self.assertEqual(manifest["total_frames"], 32)
-        self.assertEqual(self.chunk_start_calls, [0, 16, 32])
+        self.assertEqual(self.chunk_start_calls, [0, 16])
+        self.assertEqual(self.output_path.read_bytes(), b"chunk16|chunk16")
+
+    def test_exact_chunk_multiple_with_lead_in_avoids_extra_inference(self):
+        self.media.packets = 32
+        self.media.source_frames = 32
+        self.probe_frames = 32
+        result = self.run_pipeline(lead_in_frames=8)
+        self.assertEqual(result.outcome, pipeline.RunOutcome.COMPLETED)
+        self.assertEqual(result.frames, 32)
+        self.assertEqual(result.chunks_total, 2)
+        self.assertEqual(self.chunk_start_calls, [0, 8])
+        self.assertEqual(self.inference_calls, [16, 24])
+        self.assertEqual(len(self.chunk_calls), 2)
+        self.assertEqual(
+            [(c["start"], c["end"], c["frames"]) for c in self.manifest()["chunks"]],
+            [(0, 16, 16), (16, 32, 16)],
+        )
+        self.assertTrue(self.manifest()["source_complete"])
         self.assertEqual(self.output_path.read_bytes(), b"chunk16|chunk16")
 
     def test_publish_race_never_overwrites_existing_output(self):
@@ -583,6 +624,22 @@ class OutputValidationTests(unittest.TestCase):
             data, self.media, self.layout, 100
         )
         self.assertTrue(any("Expected one video stream" in p for p in problems))
+
+    def test_attached_picture_is_not_counted_as_video_stream(self):
+        data = json.loads(json.dumps(self.good))
+        data["streams"].append({
+            "codec_type": "video",
+            "codec_name": "mjpeg",
+            "width": 300,
+            "height": 300,
+            "disposition": {"attached_pic": 1, "default": 0, "forced": 0},
+        })
+        self.assertEqual(
+            pipeline.validate_output_probe(
+                data, self.media, self.layout, 100
+            ),
+            [],
+        )
 
     def test_stream_metadata_and_format_tags_are_verified(self):
         self.media.streams = [

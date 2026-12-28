@@ -1,12 +1,16 @@
 """Atomic filesystem helpers and resumable checkpoint manifest tests."""
 from __future__ import annotations
 
+import errno
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from enhancia_flashvsrplus import checkpoints
+from enhancia_flashvsrplus import utils as utils_mod
 from enhancia_flashvsrplus.errors import ChunkAborted
 from enhancia_flashvsrplus.utils import (
     file_sha256,
@@ -86,6 +90,54 @@ class UtilsTests(unittest.TestCase):
             self.assertFalse(dest.exists())
             self.assertTrue(src.exists())
 
+    def test_publish_file_fsyncs_and_ignores_source_unlink_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "work" / "final.mkv"
+            src.parent.mkdir()
+            src.write_bytes(b"output")
+            dest = root / "out" / "final.mkv"
+            real_unlink = os.unlink
+
+            def fail_source_unlink(path, *args, **kwargs):
+                if Path(path) == src:
+                    raise PermissionError("source is read-only")
+                return real_unlink(path, *args, **kwargs)
+
+            with mock.patch.object(utils_mod, "_fsync_file") as fsync_file, \
+                    mock.patch.object(utils_mod, "_fsync_directory") as fsync_dir, \
+                    mock.patch.object(utils_mod.os, "unlink",
+                                      side_effect=fail_source_unlink):
+                publish_file(src, dest)
+            fsync_file.assert_called_once_with(src)
+            fsync_dir.assert_called_once_with(dest.parent)
+            self.assertEqual(dest.read_bytes(), b"output")
+            self.assertTrue(src.exists())
+
+    def test_publish_file_cross_device_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "work" / "final.mkv"
+            src.parent.mkdir()
+            src.write_bytes(b"cross-device output")
+            dest = root / "out" / "final.mkv"
+            calls = []
+            real_link = os.link
+
+            def cross_device_once(source, destination):
+                calls.append((Path(source), Path(destination)))
+                if len(calls) == 1:
+                    raise OSError(errno.EXDEV, "cross-device link")
+                return real_link(source, destination)
+
+            with mock.patch.object(utils_mod.os, "link",
+                                   side_effect=cross_device_once):
+                publish_file(src, dest)
+            self.assertEqual(dest.read_bytes(), b"cross-device output")
+            self.assertFalse(src.exists())
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(list(dest.parent.glob(".*.tmp")), [])
+
     def test_remove_path_files_and_dirs(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -135,6 +187,7 @@ class CheckpointTests(unittest.TestCase):
         (self.checkpoints / "chunk_00000.mkv").write_bytes(b"orphan")
         (self.checkpoints / "state.pt").write_bytes(b"stale")
         (self.checkpoints / ".grain_chunk_00000.tbl").write_text("stale")
+        (self.checkpoints / ".manifest.json.stale").write_text("stale")
         self.work.mkdir()
         (self.work / "chunk_00000.partial.mkv").write_bytes(b"partial")
         (self.work / ".grain_chunk_00000.tbl").write_text("stale")
@@ -150,6 +203,7 @@ class CheckpointTests(unittest.TestCase):
         self.assertFalse((self.checkpoints / "chunk_00000.mkv").exists())
         self.assertFalse((self.checkpoints / "state.pt").exists())
         self.assertFalse((self.checkpoints / ".grain_chunk_00000.tbl").exists())
+        self.assertFalse((self.checkpoints / ".manifest.json.stale").exists())
         self.assertTrue(self.checkpoints.exists())
         self.assertTrue(self.work.exists())
         self.assertEqual(list(self.work.iterdir()), [])
@@ -164,6 +218,7 @@ class CheckpointTests(unittest.TestCase):
         write_json_atomic(mpath, manifest)
         (self.work / "stale.log").write_text("log")
         (self.checkpoints / ".grain_chunk_00001.tbl").write_text("stale")
+        (self.checkpoints / ".manifest.json.stale").write_text("stale")
 
         resumed, _ = checkpoints.prepare_checkpoints(
             self.checkpoints, self.work, self.identity
@@ -173,6 +228,7 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(resumed["total_frames"], 64)
         self.assertFalse((self.work / "stale.log").exists())
         self.assertFalse((self.checkpoints / ".grain_chunk_00001.tbl").exists())
+        self.assertFalse((self.checkpoints / ".manifest.json.stale").exists())
 
     def test_manifest_mismatch_is_rejected(self):
         checkpoints.prepare_checkpoints(

@@ -481,16 +481,18 @@ class WorkerTests(unittest.TestCase):
                     manager.start()
                     job = manager.submit(make_submission(mkv))
                     wait_until(started.is_set)
+                    expected_states = {
+                        "cancel": ("cancelled", "completed"),
+                        "pause": ("paused", "completed"),
+                        "suspend": ("suspended", "completed"),
+                    }[action]
                     try:
-                        if action == "cancel":
-                            manager.cancel(job["id"])
-                        else:
-                            manager.pause(job["id"])
+                        getattr(manager, action)(job["id"])
                     except ConflictError:
                         pass
                     wait_until(
                         lambda: manager.get_job(job["id"])["state"]
-                        in ("completed", "cancelled", "paused", "suspended")
+                        in expected_states
                     )
                 finally:
                     manager.close()

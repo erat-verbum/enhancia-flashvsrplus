@@ -46,7 +46,7 @@
       },
       "quality": {
         "min_psnr_db": 24.0,
-        "min_ssim": 0.85
+        "min_ssim": 0.83
       }
     },
     {

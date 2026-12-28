@@ -37,6 +37,9 @@ jobs:
           context: .
           platforms: linux/amd64
           push: false
+          load: true
           tags: enhancia-flashvsrplus:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Smoke test container health endpoint
+        run: bash scripts/container_smoke.sh enhancia-flashvsrplus:ci

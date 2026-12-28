@@ -27,8 +27,8 @@ def _clean_temp_files(directory: Path) -> None:
     if not directory.is_dir():
         return
     for pattern in (
-        ".grain_chunk_*.tbl", "*.tmp", "*.partial.mkv", "state.pt",
-        "state.pt.*", "anchor*.u8",
+        ".grain_chunk_*.tbl", ".manifest.json.*", "*.tmp", "*.partial.mkv",
+        "state.pt", "state.pt.*", "anchor*.u8",
     ):
         for path in directory.glob(pattern):
             with contextlib.suppress(FileNotFoundError):

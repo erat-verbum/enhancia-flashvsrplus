@@ -142,17 +142,20 @@ long GPU upscale is running.
   make a change pass.
 - For worker/API tests inject `FakeConverter` into `JobManager` instead of loading FlashVSR+.
   API tests start a real `ThreadingHTTPServer` on port `0` and use `urllib`.
-- Pipeline stub tests patch `pipeline.probe_media`, `detect_geometry`, `build_layout`,
-  `_load_runtime`, `_release_runtime`, `_run_inference`, `pipeline.frames.ffmpeg_frame_chunks`,
-  `pipeline.AV1Writer`, `pipeline.mux_output` and `pipeline.verify_output`; keep those seams intact
-  when refactoring.
+- Pipeline stub tests patch `pipeline.probe_media`, `pipeline.probe_source_frames`,
+  `detect_geometry`, `build_layout`, `_load_runtime`, `_release_runtime`, `_run_inference`,
+  `pipeline.frames.ffmpeg_frame_chunks`, `pipeline.AV1Writer`, `pipeline.mux_output` and
+  `pipeline.verify_output`; keep those seams intact when refactoring.
 - Media regression tests are in `tests/test_media_regression.py` and are skipped unless
   `FLASHVSRPLUS_MEDIA_TESTS=1`. They verify real CLI/worker API jobs, pause/suspend/resume/shutdown resume,
-  bit-for-bit non-video stream/attachment preservation, track flags/chapters/tags, native storage
-  geometry, all modes, grain continuity and quality metrics against pinned thresholds. Run them
-  locally on a GPU-enabled machine before publishing a release; standard GitHub-hosted CI has no
-  GPU. New real failures should get a fixture/regression case in `tests/fixtures/manifest.json` and
-  a test assertion.
+  bit-for-bit non-video stream/attachment preservation (including cover-art `attached_pic`
+  attachments), track flags/chapters/tags, native storage geometry, all modes, grain continuity and
+  quality metrics against pinned thresholds. Run them locally on a GPU-enabled machine before
+  publishing a release; standard GitHub-hosted CI has no GPU. New real failures should get a
+  fixture/regression case in `tests/fixtures/manifest.json` and a test assertion.
+- `scripts/container_smoke.sh IMAGE` starts an image without a GPU and verifies `/health`; CI and the
+  release workflow run it. `scripts/upstream_worker_client_smoke.py` exercises the live worker API
+  through the sibling `enhancia` `WorkerClient` during local release verification.
 - Fixture manifest checks (`tests/test_fixture_manifest.py`) validate schema and pinned checksums
   without network access, including offline checks of the fetch helper. `scripts/fetch_fixtures.py`
   downloads and verifies assets when needed.

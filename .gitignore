@@ -11,6 +11,8 @@
 .*.flashvsrplus/
 /scripts/*
 !/scripts/fetch_fixtures.py
+!/scripts/container_smoke.sh
+!/scripts/upstream_worker_client_smoke.py
 
 # Local fixture downloads if pointed at another directory
 /tests/fixtures/*.mkv

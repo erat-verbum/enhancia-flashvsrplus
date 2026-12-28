@@ -31,6 +31,7 @@ from enhancia_flashvsrplus.jobspec import JobOptions
 from enhancia_flashvsrplus.media import (
     build_layout,
     detect_geometry,
+    is_attached_picture,
     parse_fraction,
     probe_json,
     probe_media,
@@ -267,7 +268,7 @@ class MediaRegressionTests(unittest.TestCase):
         proc = subprocess.run(
             [
                 "ffmpeg", "-hide_banner", "-loglevel", "info", "-i", str(path),
-                "-map", "0:v:0", "-c", "copy", "-bsf:v", "trace_headers",
+                "-map", "0:V:0", "-c", "copy", "-bsf:v", "trace_headers",
                 "-frames:v", "1", "-f", "null", "-",
             ],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60,
@@ -298,7 +299,7 @@ class MediaRegressionTests(unittest.TestCase):
         vf = f"{prefix}select='{expr}',scale={w}:{h}:flags=bicubic,format=gray"
         raw = subprocess.check_output([
             "ffmpeg", "-v", "error", "-nostdin", "-i", str(path),
-            "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", vf,
+            "-map", "0:V:0", "-an", "-sn", "-dn", "-vf", vf,
             "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "gray", "-",
         ])
         frame_bytes = w * h
@@ -337,7 +338,10 @@ class MediaRegressionTests(unittest.TestCase):
         media = probe_media(source)
         data = probe_json(output, count_packets=True)
         streams = data["streams"]
-        videos = [s for s in streams if s.get("codec_type") == "video"]
+        videos = [
+            s for s in streams
+            if s.get("codec_type") == "video" and not is_attached_picture(s)
+        ]
         self.assertEqual(len(videos), 1)
         video = videos[0]
         self.assertEqual(video.get("codec_name"), "av1")
@@ -552,6 +556,15 @@ class MediaRegressionTests(unittest.TestCase):
             )
             attachment = tmp_path / "attachment.bin"
             attachment.write_bytes(b"\x00\x01attachment bytes\xff\xee")
+            cover = tmp_path / "cover.jpg"
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error", "-nostdin",
+                    "-f", "lavfi", "-i", "color=c=red:s=32x32",
+                    "-frames:v", "1", "-q:v", "2", str(cover),
+                ],
+                check=True,
+            )
             chapters = tmp_path / "chapters.xml"
             chapters.write_text(
                 '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -582,6 +595,9 @@ class MediaRegressionTests(unittest.TestCase):
                     "--attachment-name", "attachment.bin",
                     "--attachment-mime-type", "application/octet-stream",
                     "--attach-file", str(attachment),
+                    "--attachment-name", "cover.jpg",
+                    "--attachment-mime-type", "image/jpeg",
+                    "--attach-file", str(cover),
                     "--chapters", str(chapters),
                     "--global-tags", str(tags),
                 ],
@@ -599,7 +615,11 @@ class MediaRegressionTests(unittest.TestCase):
             )
             self.assertEqual(result.outcome, pipeline.RunOutcome.COMPLETED)
             source_doc = self._mkv_json(source)
-            self.assertEqual(len(source_doc.get("attachments", [])), 1)
+            self.assertEqual(len(source_doc.get("attachments", [])), 2)
+            source_probe = probe_json(source, count_packets=True)
+            self.assertTrue(
+                any(is_attached_picture(s) for s in source_probe["streams"])
+            )
             case = self._generated_case(
                 source, mode="2x", grain_preset=None, frames=4,
                 subtitle=1, chapters=len(source_doc.get("chapters", [])),

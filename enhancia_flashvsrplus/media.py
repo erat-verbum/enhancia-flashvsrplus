@@ -122,7 +122,7 @@ def probe_json(path: Path, count_packets: bool = False, control=None) -> dict:
         "display_aspect_ratio,r_frame_rate,avg_frame_rate,pix_fmt,field_order,"
         "start_time,duration,nb_read_packets,nb_frames,color_range,color_space,"
         "color_transfer,color_primaries,channels,channel_layout:"
-        "stream_tags:stream_disposition=default,forced:"
+        "stream_tags:stream_disposition=default,forced,attached_pic:"
         "format=duration,start_time,size,bit_rate:format_tags",
         "-of", "json", str(path),
     ]
@@ -138,11 +138,23 @@ def probe_json(path: Path, count_packets: bool = False, control=None) -> dict:
         raise RuntimeError(f"ffprobe returned invalid JSON for {path}") from exc
 
 
+def is_attached_picture(stream: dict) -> bool:
+    disposition = stream.get("disposition") or {}
+    value = disposition.get("attached_pic", 0)
+    try:
+        return bool(int(value))
+    except (TypeError, ValueError):
+        return bool(value)
+
+
 def probe_media(path: Path, control=None) -> MediaInfo:
     path = Path(path)
     data = probe_json(path, count_packets=True, control=control)
     streams = data.get("streams", [])
-    video_streams = [s for s in streams if s.get("codec_type") == "video"]
+    video_streams = [
+        s for s in streams
+        if s.get("codec_type") == "video" and not is_attached_picture(s)
+    ]
     if not video_streams:
         raise RuntimeError(f"No video stream found in {path}")
     if len(video_streams) > 1:
@@ -251,6 +263,29 @@ def probe_media(path: Path, control=None) -> MediaInfo:
     )
 
 
+def count_video_frames(path: Path, control=None) -> int:
+    """Count decoded non-attached video frames with an independent ffprobe pass."""
+    path = Path(path)
+    cmd = [
+        "ffprobe", "-v", "error", "-select_streams", "V:0", "-count_frames",
+        "-show_entries", "stream=nb_read_frames", "-of", "json", str(path),
+    ]
+    _rc, out, _err = run_process(
+        cmd,
+        control=control,
+        merge_stderr=False,
+        description=f"ffprobe frame count for {path}",
+    )
+    try:
+        streams = json.loads(out).get("streams", [])
+        frames = int(streams[0].get("nb_read_frames") or 0)
+    except (json.JSONDecodeError, KeyError, IndexError, TypeError, ValueError) as exc:
+        raise RuntimeError(f"ffprobe did not report a frame count for {path}") from exc
+    if frames <= 0:
+        raise RuntimeError(f"Input video has no countable frames: {path}")
+    return frames
+
+
 def _round_multiple(value: float, multiple: int) -> int:
     return max(multiple, int(round(value / multiple)) * multiple)
 
@@ -276,7 +311,7 @@ def _sample_luma(
         cmd = [
             "ffmpeg", "-v", "error", "-nostdin",
             "-ss", f"{max(t, 0.0):.3f}",
-            "-i", str(path), "-map", "0:v:0", "-frames:v", "1",
+            "-i", str(path), "-map", "0:V:0", "-frames:v", "1",
             "-vf",
             f"scale={media.disp_width}:{media.disp_height}:flags=bicubic,format=gray",
             "-f", "rawvideo", "-pix_fmt", "gray", "-",

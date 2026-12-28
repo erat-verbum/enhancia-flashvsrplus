@@ -121,6 +121,25 @@ def run_process(
     return rc, out_value, stderr_text
 
 
+def _fsync_file(path: Path) -> None:
+    with open(path, "rb") as handle:
+        os.fsync(handle.fileno())
+
+
+def _fsync_directory(path: Path) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    fd = os.open(path, flags)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _unlink_source_best_effort(path: Path) -> None:
+    with contextlib.suppress(OSError):
+        os.unlink(path)
+
+
 def publish_file(source: Path, destination: Path, *, control=None) -> None:
     """Atomically expose a finished file without ever overwriting one.
 
@@ -137,18 +156,21 @@ def publish_file(source: Path, destination: Path, *, control=None) -> None:
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(f"output already exists: {destination}")
     try:
+        _fsync_file(source)
         os.link(source, destination)
-        with contextlib.suppress(FileNotFoundError):
-            source.unlink()
-        return
     except OSError as exc:
         if exc.errno == errno.EEXIST:
             raise FileExistsError(f"output already exists: {destination}") from exc
         if exc.errno not in (errno.EXDEV, errno.EPERM, errno.EOPNOTSUPP):
             raise
+    else:
+        _fsync_directory(destination.parent)
+        _unlink_source_best_effort(source)
+        return
     staging = destination.parent / (
         f".{destination.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
     )
+    published = False
     try:
         with open(source, "rb") as src, open(staging, "wb") as dst:
             while True:
@@ -168,11 +190,13 @@ def publish_file(source: Path, destination: Path, *, control=None) -> None:
             if exc.errno == errno.EEXIST:
                 raise FileExistsError(f"output already exists: {destination}") from exc
             raise
-        with contextlib.suppress(FileNotFoundError):
-            source.unlink()
+        published = True
+        _fsync_directory(destination.parent)
     finally:
         with contextlib.suppress(FileNotFoundError):
             staging.unlink()
+    if published:
+        _unlink_source_best_effort(source)
 
 
 def remove_path(path: Path) -> None:

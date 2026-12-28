@@ -46,6 +46,10 @@ class RunResult:
     elapsed_seconds: float
 
 
+def probe_source_frames(input_path: Path, control: JobControl | None = None) -> int:
+    return media_mod.count_video_frames(input_path, control=control)
+
+
 def _load_runtime(model_root: Path, layout: Layout, device: str, *, seed: int = 1):
     return model.create_runtime(model_root, layout, device, seed=seed)
 
@@ -197,7 +201,11 @@ def validate_output_probe(
     expected_frames: int,
 ) -> list[str]:
     streams = data.get("streams", [])
-    videos = [s for s in streams if s.get("codec_type") == "video"]
+    videos = [
+        s for s in streams
+        if s.get("codec_type") == "video"
+        and not media_mod.is_attached_picture(s)
+    ]
     if len(videos) != 1:
         return [f"Expected one video stream in output, found {len(videos)}"]
     v = videos[0]
@@ -326,7 +334,7 @@ def inspect_grain_headers(
         headers = _run_command(
             [
                 "ffmpeg", "-hide_banner", "-loglevel", "info", "-nostdin",
-                "-i", str(output), "-map", "0:v:0", "-c", "copy",
+                "-i", str(output), "-map", "0:V:0", "-c", "copy",
                 "-bsf:v", "trace_headers", "-frames:v", "1", "-f", "null", "-",
             ],
             "film grain header inspection",
@@ -411,7 +419,11 @@ def verify_output(
     if problems:
         raise RuntimeError("Output verification failed: " + "; ".join(problems))
     streams = data.get("streams", [])
-    videos = [s for s in streams if s.get("codec_type") == "video"]
+    videos = [
+        s for s in streams
+        if s.get("codec_type") == "video"
+        and not media_mod.is_attached_picture(s)
+    ]
     packets = int(videos[0].get("nb_read_packets") or 0) if videos else 0
     non_video_count = sum(
         1 for s in streams if s.get("codec_type") != "video"
@@ -529,6 +541,7 @@ def upscale_mkv(
         # 1. Analyze input media
         ui.stage(0, f"Analyze input MKV · {input_path.name}")
         media = probe_media(input_path, control=control)
+        expected_source_frames = probe_source_frames(input_path, control=control)
         audio_streams = [
             s for s in media.streams if s.get("codec_type") == "audio"
         ]
@@ -628,7 +641,22 @@ def upscale_mkv(
         )
         resumed_frames = completed_frames
         source_complete = bool(manifest.get("source_complete", False))
-        total_hint = max(int(media.packets), 1)
+        if completed_frames > expected_source_frames:
+            raise RuntimeError(
+                f"Resume checkpoint has {completed_frames} frames, more than "
+                f"source frame count {expected_source_frames}"
+            )
+        if source_complete:
+            if completed_frames != expected_source_frames:
+                raise RuntimeError(
+                    f"Resume checkpoint is marked complete at {completed_frames} "
+                    f"frames, expected {expected_source_frames}"
+                )
+        elif completed_frames == expected_source_frames:
+            source_complete = True
+            manifest["source_complete"] = True
+            write_json_atomic(manifest_path, manifest)
+        total_hint = expected_source_frames
         if resumed_chunks:
             print(
                 f"Resume: {len(resumed_chunks)} saved chunk(s), "
@@ -736,6 +764,11 @@ def upscale_mkv(
                 prefetched = None
                 chunks_iter = None
                 if completed > 0:
+                    if completed != expected_source_frames:
+                        raise RuntimeError(
+                            f"Input decode ended at {completed} frames, "
+                            f"expected {expected_source_frames}"
+                        )
                     source_complete = True
                     manifest["source_complete"] = True
                     manifest["total_frames"] = completed
@@ -851,13 +884,31 @@ def upscale_mkv(
                 )
             if expected_new == 0:
                 partial_path.unlink(missing_ok=True)
+                if completed == expected_source_frames:
+                    source_complete = True
+                    manifest["source_complete"] = True
+                    manifest["total_frames"] = completed
+                    write_json_atomic(manifest_path, manifest)
+                    break
                 if completed == 0:
                     raise RuntimeError("FlashVSR+ produced no frames")
-                source_complete = True
-                manifest["source_complete"] = True
-                manifest["total_frames"] = completed
-                write_json_atomic(manifest_path, manifest)
-                break
+                raise RuntimeError(
+                    f"Input decode ended at {completed} frames, "
+                    f"expected {expected_source_frames}"
+                )
+            end_frame = completed + written_chunk
+            if end_frame > expected_source_frames:
+                partial_path.unlink(missing_ok=True)
+                raise RuntimeError(
+                    f"Input decode produced {end_frame} frames, "
+                    f"expected {expected_source_frames}"
+                )
+            if written_chunk < chunk_frames and end_frame != expected_source_frames:
+                partial_path.unlink(missing_ok=True)
+                raise RuntimeError(
+                    f"Input decode ended at {end_frame} frames, "
+                    f"expected {expected_source_frames}"
+                )
 
             chunk_seed = (
                 grain.chunk_grain_seed(grain_name, completed, grain_dir)
@@ -881,8 +932,7 @@ def upscale_mkv(
                 shutil.move(str(partial_video), str(chunk_target))
             size = chunk_target.stat().st_size
             digest = file_sha256(chunk_target)
-            end_frame = completed + written_chunk
-            source_end = expected_new < chunk_frames
+            source_end = end_frame == expected_source_frames
             entry = {
                 "index": chunk_index,
                 "start": completed,
@@ -922,6 +972,11 @@ def upscale_mkv(
         )
         if not source_complete or written_frames <= 0:
             raise RuntimeError("Chunk loop ended before source completed")
+        if written_frames != expected_source_frames:
+            raise RuntimeError(
+                f"Completed source has {written_frames} frames, "
+                f"expected {expected_source_frames}"
+            )
         ui.update(frames=written_frames, total_frames=written_frames)
         extra_resume = (
             f"; {processed_this_run} frames processed this run"
@@ -950,7 +1005,7 @@ def upscale_mkv(
             input_path,
             media,
             layout,
-            written_frames,
+            expected_source_frames,
             ui,
             grain_preset=grain_name,
             control=control,

@@ -79,7 +79,7 @@ def ffmpeg_frame_chunks(
         cmd += ["-seek_timestamp", "1", "-ss", f"{seek_time:.6f}"]
     cmd += [
         "-i", str(input_path),
-        "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", vf,
+        "-map", "0:V:0", "-an", "-sn", "-dn", "-vf", vf,
         "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
     ]
     err_file = open(err_log, "wb")
@@ -193,7 +193,7 @@ def _video_keyframes(
         return cached
     _rc, first_raw, _err = run_process(
         [
-            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "ffprobe", "-v", "error", "-select_streams", "V:0",
             "-read_intervals", "%+#30",
             "-show_entries", "frame=pts_time,best_effort_timestamp_time",
             "-of", "json", str(input_path),
@@ -217,7 +217,7 @@ def _video_keyframes(
         return []
     _rc, key_raw, _err = run_process(
         [
-            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "ffprobe", "-v", "error", "-select_streams", "V:0",
             "-skip_frame", "nokey",
             "-show_entries", "frame=pts_time,best_effort_timestamp_time",
             "-of", "json", str(input_path),

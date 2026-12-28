@@ -65,6 +65,14 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Smoke test published image
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          owner="$(printf '%s' "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          image="ghcr.io/${owner}/enhancia-flashvsrplus:${TAG}"
+          docker pull "$image"
+          bash scripts/container_smoke.sh "$image"
       - name: Add image reference to release notes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

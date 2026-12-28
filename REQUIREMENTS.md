@@ -199,12 +199,15 @@ and no legacy overwrite path remains.
   table hash are part of the resume identity.
 - **Stream and metadata preservation.** All non-video streams are copied bit-for-bit in original
   order, preserving language, titles, default/forced flags, audio codecs and subtitles. Chapters,
-  attachments and tags are preserved; source video timing offsets are honored. The source MKV is
-  never modified.
+  attachments and tags are preserved; attached cover-art pictures are treated as attachments rather
+  than extra video streams. Source video timing offsets are honored. The source MKV is never
+  modified.
 - **Automatic verification.** Before publishing, the staged output is checked for AV1 10-bit
-  format, expected dimensions, frame count, frame rate, BT.709 limited-range colour tags,
-  preserved non-video streams/metadata and film grain parameters when grain is enabled. Failure
-  publishes no partial final output and leaves any existing destination untouched.
+  format, expected dimensions, frame count against an independent decoded source frame count from
+  `ffprobe`, frame rate, BT.709 limited-range colour tags, preserved non-video streams/metadata and
+  film grain parameters when grain is enabled. Publish fsyncs the staged file and destination
+  directory before reporting completion. Failure publishes no partial final output and leaves any
+  existing destination untouched.
 
 ## Testing and fixtures
 
@@ -219,6 +222,10 @@ and no legacy overwrite path remains.
     resume conflicts, SQLite persistence, startup recovery and atomic never-overwrite publishing;
   - chunk resume: completed chunks reused, in-flight work repeated, manifest mismatches rejected
     and stale grain tables removed;
+  - frame accounting: independent source frame count verification, exact chunk-boundary completion
+    with and without lead-in, and decode shortfall/overshoot rejection without publishing;
+  - publisher durability: fsync ordering, cross-device fallback and source-cleanup failures that
+    must not turn a published output into a failed job;
   - grain presets: loading, case-insensitive selection, `Classic35` default, `None` disabling and
     chunk-boundary seed continuity;
   - CLI behaviour: option parsing, progress/exit codes and failure paths.
@@ -233,7 +240,7 @@ and no legacy overwrite path remains.
     chunk boundary;
   - pause, suspend/resume and interruption, verifying completed chunks are reused;
   - stream and metadata preservation with multiple audio tracks, DVD subtitles, chapters,
-    attachments, forced/default flags and tags;
+    attachments (including cover-art `attached_pic` images), forced/default flags and tags;
   - exact checks on codec, pixel format, colour tags, dimensions, frame count, frame rate, stream
     list and grain headers, plus decoded-frame quality against pinned reference metrics with fixed
     tolerances rather than fragile bit-exact container hashes;
@@ -305,12 +312,14 @@ distribution channels, with versions pinned so a build can be repeated.
 GitHub Actions runs CI and publishes release images to GitHub Container Registry.
 
 - **Continuous integration.** Every pull request and push runs the default code tests and builds
-  the Docker image without pushing it. Media regression tests are a pre-release local/manual check
-  on a GPU-enabled machine. A failed default test or build blocks release.
+  the Docker image without pushing it, then starts the built image without a GPU and verifies its
+  `/health` endpoint. Media regression tests are a pre-release local/manual check on a GPU-enabled
+  machine. A failed default test, build or container health smoke test blocks release.
 - **Release pipeline.** Publishing a versioned GitHub release (tag beginning with `v`, e.g.
   `v1.2.3`) triggers a workflow that reruns the default code tests, builds the image from the
-  released commit, and pushes it to `ghcr.io/<owner>/enhancia-flashvsrplus` with the release tag
-  (`v1.2.3`), the bare semver version (`1.2.3`), and `latest` for stable releases. Asset-only
+  released commit, pushes it to `ghcr.io/<owner>/enhancia-flashvsrplus` with the release tag
+  (`v1.2.3`), the bare semver version (`1.2.3`), and `latest` for stable releases, then pulls the
+  published image and verifies its `/health` endpoint before updating the release notes. Asset-only
   release tags (`weights-v1`, `fixtures-v1`) do not trigger image publishing. It uses the
   workflow's built-in `GITHUB_TOKEN` with `packages: write`; no personal access token is stored.
 - **Platform and runner.** Images are `linux/amd64` for NVIDIA GPUs. Building needs no GPU, but the
