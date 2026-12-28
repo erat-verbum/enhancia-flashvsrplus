@@ -633,7 +633,7 @@ class MediaRegressionTests(unittest.TestCase):
         thread.start()
         return thread
 
-    def test_pause_resume_and_interruption_reuse_completed_chunks(self):
+    def test_pause_suspend_resume_and_interruption_reuse_completed_chunks(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             source = self._make_short_source(
@@ -672,16 +672,31 @@ class MediaRegressionTests(unittest.TestCase):
             self.assertFalse(output.exists())
             self.assertFalse(work_dir.exists())
 
+            control_suspend = JobControl()
+            trigger_suspend = self._trigger_control_after_chunk(
+                control_suspend, manifest_path, len(chunks1), "suspend"
+            )
+            result_suspend = run(control_suspend)
+            trigger_suspend.join(timeout=5)
+            self.assertEqual(result_suspend.outcome, pipeline.RunOutcome.STOPPED)
+            manifest_suspend = json.loads(manifest_path.read_text())
+            chunks_suspend = manifest_suspend["chunks"]
+            self.assertGreater(len(chunks_suspend), len(chunks1))
+            self.assertFalse(output.exists())
+            self.assertFalse(work_dir.exists())
+            for name, digest in hashes1.items():
+                self.assertEqual(_sha256(checkpoint_dir / name), digest)
+
             control2 = JobControl()
             trigger2 = self._trigger_control_after_chunk(
-                control2, manifest_path, len(chunks1), "shutdown"
+                control2, manifest_path, len(chunks_suspend), "shutdown"
             )
             result2 = run(control2)
             trigger2.join(timeout=5)
             self.assertEqual(result2.outcome, pipeline.RunOutcome.STOPPED)
             manifest2 = json.loads(manifest_path.read_text())
             chunks2 = manifest2["chunks"]
-            self.assertGreater(len(chunks2), len(chunks1))
+            self.assertGreater(len(chunks2), len(chunks_suspend))
             self.assertFalse(output.exists())
             for name, digest in hashes1.items():
                 self.assertEqual(_sha256(checkpoint_dir / name), digest)

@@ -113,7 +113,7 @@ class JobRequestHandler(BaseHTTPRequestHandler):
             if (
                 len(parts) == 3
                 and parts[0] == "jobs"
-                and parts[2] in ("pause", "resume", "cancel")
+                and parts[2] in ("pause", "resume", "cancel", "suspend")
             ):
                 job_id, action = parts[1], parts[2]
                 if method != "POST":

@@ -110,6 +110,97 @@ class WorkerTests(unittest.TestCase):
         self.assertFalse(manager.store.work_dir(job1["id"]).exists())
         self.assertFalse(manager.store.checkpoint_dir(job1["id"]).exists())
 
+    def test_suspend_releases_slot_and_resume_reacquires_after_other_job(self):
+        gate = threading.Event()
+        fake = FakeConverter(complete_event=gate)
+        manager = self.new_manager(fake)
+        manager.start()
+        job1 = manager.submit(make_submission(self.mkv))
+        job2 = manager.submit(make_submission(self.mkv))
+        wait_until(lambda: manager.get_job(job1["id"])["state"] == "running")
+        wait_until(lambda: fake.active == 1)
+        wait_until(lambda: manager.get_job(job1["id"])["progress"]["percent"] == 25)
+
+        suspended = manager.suspend(job1["id"])
+        self.assertEqual(suspended["state"], "suspended")
+        self.assertEqual(
+            suspended["progress"], {"percent": 25, "eta_seconds": None}
+        )
+        self.assertFalse(manager.store.work_dir(job1["id"]).exists())
+        self.assertTrue(
+            (manager.store.checkpoint_dir(job1["id"]) / "manifest.json").exists()
+        )
+
+        wait_until(lambda: manager.get_job(job2["id"])["state"] == "running")
+        wait_until(lambda: fake.active == 1)
+        self.assertEqual(manager.get_job(job1["id"])["state"], "suspended")
+        with self.assertRaises(ConflictError):
+            manager.resume(job1["id"])
+        self.assertEqual(manager.get_job(job1["id"])["state"], "suspended")
+
+        paused2 = manager.pause(job2["id"])
+        self.assertEqual(paused2["state"], "paused")
+        with self.assertRaises(ConflictError):
+            manager.resume(job1["id"])
+        cancelled2 = manager.cancel(job2["id"])
+        self.assertEqual(cancelled2["state"], "cancelled")
+
+        gate.set()
+        resumed = manager.resume(job1["id"])
+        self.assertEqual(resumed["state"], "running")
+        wait_until(lambda: manager.get_job(job1["id"])["state"] == "completed")
+        self.assertEqual(
+            [call["job_id"] for call in fake.calls],
+            [job1["id"], job2["id"], job1["id"]],
+        )
+        self.assertEqual(fake.calls[2]["previous_calls"], 1)
+        self.assertEqual(fake.max_active, 1)
+        self.assertFalse(manager.store.work_dir(job1["id"]).exists())
+        self.assertFalse(manager.store.checkpoint_dir(job1["id"]).exists())
+
+    def test_cancel_suspended_job_cleans_files_without_blocking_active_job(self):
+        gate = threading.Event()
+        fake = FakeConverter(complete_event=gate)
+        manager = self.new_manager(fake)
+        manager.start()
+        job1 = manager.submit(make_submission(self.mkv))
+        job2 = manager.submit(make_submission(self.mkv))
+        wait_until(lambda: manager.get_job(job1["id"])["state"] == "running")
+        wait_until(lambda: fake.active == 1)
+        manager.suspend(job1["id"])
+        wait_until(lambda: manager.get_job(job2["id"])["state"] == "running")
+        wait_until(lambda: fake.active == 1)
+        cancelled = manager.cancel(job1["id"])
+        self.assertEqual(cancelled["state"], "cancelled")
+        self.assertIsNotNone(cancelled["finished_at"])
+        self.assertFalse(manager.store.work_dir(job1["id"]).exists())
+        self.assertFalse(manager.store.checkpoint_dir(job1["id"]).exists())
+        self.assertEqual(manager.get_job(job2["id"])["state"], "running")
+        self.assertEqual(fake.active, 1)
+        with self.assertRaises(ConflictError):
+            manager.resume(job1["id"])
+        gate.set()
+        wait_until(lambda: manager.get_job(job2["id"])["state"] == "completed")
+
+    def test_suspend_cancelled_or_completed_job_conflicts(self):
+        manager = self.new_manager(FakeConverter(write_output=True))
+        queued = manager.submit(make_submission(self.mkv))
+        with self.assertRaises(ConflictError):
+            manager.suspend(queued["id"])
+        manager.start()
+        wait_until(lambda: manager.get_job(queued["id"])["state"] == "completed")
+        with self.assertRaises(ConflictError):
+            manager.suspend(queued["id"])
+        cancelled_job = manager.submit(
+            {
+                **make_submission(self.mkv),
+                "output": str(Path(self.config.output_dir) / "c.mkv"),
+            }
+        )
+        manager.cancel(cancelled_job["id"])
+        with self.assertRaises(ConflictError):
+            manager.suspend(cancelled_job["id"])
+
     def test_cancel_queued_and_running_jobs_with_cleanup(self):
         fake = FakeConverter(complete_event=threading.Event())
         manager = self.new_manager(fake)
@@ -225,6 +316,8 @@ class WorkerTests(unittest.TestCase):
         with self.assertRaises(NotFoundError):
             manager.pause("job_missing")
         with self.assertRaises(NotFoundError):
+            manager.suspend("job_missing")
+        with self.assertRaises(NotFoundError):
             manager.resume("job_missing")
         with self.assertRaises(NotFoundError):
             manager.cancel("job_missing")
@@ -307,6 +400,41 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(fake.calls[0]["job_id"], old_paused["id"])
         self.assertEqual(fake.calls[0]["previous_calls"], 1)
 
+    def test_startup_keeps_suspended_suspended_and_lets_queued_run(self):
+        store = JobStore(self.config)
+        suspended = store.create_job({"input": str(self.mkv)})
+        store.claim_queued(suspended["id"])
+        store.suspend_running(suspended["id"])
+        queued = store.create_job({"input": str(self.mkv)})
+        store.close()
+        checkpoint_dir = Path(self.config.state_dir) / "checkpoints" / suspended["id"]
+        checkpoint_dir.mkdir(parents=True)
+        write_json_atomic(checkpoint_dir / "manifest.json", {"calls": 1})
+        work_dir = Path(self.config.state_dir) / "work" / suspended["id"]
+        work_dir.mkdir(parents=True)
+        (work_dir / "tmp").write_text("x", encoding="utf-8")
+
+        fake = FakeConverter()
+        manager = self.new_manager(fake)
+        manager.start()
+        wait_until(lambda: manager.get_job(queued["id"])["state"] == "completed")
+        self.assertEqual(manager.get_job(suspended["id"])["state"], "suspended")
+        self.assertTrue((checkpoint_dir / "manifest.json").exists())
+        self.assertFalse(work_dir.exists())
+        self.assertEqual(
+            [call["job_id"] for call in fake.calls], [queued["id"]]
+        )
+
+        resumed = manager.resume(suspended["id"])
+        self.assertEqual(resumed["state"], "running")
+        wait_until(lambda: manager.get_job(suspended["id"])["state"] == "completed")
+        self.assertEqual(
+            [call["job_id"] for call in fake.calls],
+            [queued["id"], suspended["id"]],
+        )
+        self.assertEqual(fake.calls[1]["previous_calls"], 1)
+        self.assertFalse(checkpoint_dir.exists())
+
     def test_health_reflects_worker_lifecycle(self):
         manager = self.new_manager(FakeConverter(complete_event=threading.Event()))
         self.assertFalse(manager.healthy())
@@ -328,8 +456,8 @@ class WorkerTests(unittest.TestCase):
             manager.submit({"input": "relative.mkv"})
         self.assertEqual(manager.list_jobs(), [])
 
-    def test_pause_and_cancel_racing_completion_keep_consistent_state(self):
-        for action in ("pause", "cancel"):
+    def test_pause_suspend_and_cancel_racing_completion_keep_consistent_state(self):
+        for action in ("pause", "suspend", "cancel"):
             with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 config = make_config(root)
@@ -362,7 +490,7 @@ class WorkerTests(unittest.TestCase):
                         pass
                     wait_until(
                         lambda: manager.get_job(job["id"])["state"]
-                        in ("completed", "cancelled", "paused")
+                        in ("completed", "cancelled", "paused", "suspended")
                     )
                 finally:
                     manager.close()

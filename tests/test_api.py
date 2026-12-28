@@ -135,6 +135,7 @@ class ApiTests(unittest.TestCase):
             ("PATCH", "/jobs"),
             ("DELETE", "/jobs"),
             ("GET", "/jobs/job_1/pause"),
+            ("GET", "/jobs/job_1/suspend"),
             ("PUT", "/jobs/job_1"),
             ("OPTIONS", "/health"),
         ):
@@ -189,6 +190,39 @@ class ApiTests(unittest.TestCase):
         self.assertIsNone(body)
         status, _ = self.request("POST", f"/jobs/{job['id']}/pause")
         self.assertEqual(status, 404)
+
+    def test_suspend_resume_and_cancel_transitions_and_conflicts(self):
+        self.start_server(FakeConverter(complete_event=threading.Event()))
+        job = self.manager.submit(make_submission(self.mkv))
+        wait_until(lambda: self.manager.get_job(job["id"])["state"] == "running")
+        status, suspended = self.request("POST", f"/jobs/{job['id']}/suspend")
+        self.assertEqual(status, 200)
+        self.assertEqual(suspended["state"], "suspended")
+        self.assertIsNone(suspended["progress"]["eta_seconds"])
+        for action in ("suspend", "pause"):
+            status, body = self.request("POST", f"/jobs/{job['id']}/{action}")
+            self.assertEqual(status, 409)
+            self.assertIn("error", body)
+        status, resumed = self.request("POST", f"/jobs/{job['id']}/resume")
+        self.assertEqual(status, 200)
+        self.assertEqual(resumed["state"], "running")
+        status, body = self.request("POST", f"/jobs/{job['id']}/resume")
+        self.assertEqual(status, 409)
+        self.assertIn("error", body)
+        status, suspended = self.request("POST", f"/jobs/{job['id']}/suspend")
+        self.assertEqual(status, 200)
+        self.assertEqual(suspended["state"], "suspended")
+        status, cancelled = self.request("POST", f"/jobs/{job['id']}/cancel")
+        self.assertEqual(status, 200)
+        self.assertEqual(cancelled["state"], "cancelled")
+        self.assertFalse(self.manager.store.work_dir(job["id"]).exists())
+        self.assertFalse(self.manager.store.checkpoint_dir(job["id"]).exists())
+        status, body = self.request("POST", f"/jobs/{job['id']}/suspend")
+        self.assertEqual(status, 409)
+        self.assertIn("error", body)
+        status, body = self.request("POST", "/jobs/job_missing/suspend")
+        self.assertEqual(status, 404)
+        self.assertIn("error", body)
 
     def test_resume_and_delete_completed_job_keeps_output(self):
         self.start_server(FakeConverter(write_output=True))

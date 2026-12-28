@@ -15,24 +15,27 @@ product contract. This file explains the repository structure and how to change 
   - `/state/worker.db` is SQLite in WAL mode and the source of truth for job records.
   - Completed chunks and the resume manifest live under `/state/checkpoints/<job-id>/`; transient
     decode/scale/encode files and grain tables live under `/state/work/<job-id>/` and are discarded
-    on pause/shutdown/startup. Chunk files are SHA-256 verified on resume.
+    on pause/suspend/shutdown/startup. Chunk files are SHA-256 verified on resume.
   - The manifest is replaced atomically after each completed chunk and records the immutable job
     identity (source, output, mode, grain preset, pixel handling, geometry/layout, fps, chunking,
     seeds and grain-table hash). Mismatches are rejected; corrupt/missing tail chunks are discarded
     and recomputed.
-  - Completed/failed/cancelled jobs clean up work/checkpoint files; paused and
+  - Completed/failed/cancelled jobs clean up work/checkpoint files; paused, suspended and
     interrupted-running jobs keep checkpoints for resume (transient work files are discarded and
     rebuilt). `DELETE /jobs/{id}` deletes the record and state files, never `/output` files.
 - **Job behavior rules.**
   - Exactly one job runs at a time, FIFO.
-  - A paused job holds the single slot; queued jobs wait.
-  - Pause takes effect at the next completed work chunk. Cancel and shutdown abort the in-flight
-    chunk promptly, remove partial files and terminate encoder/decoder subprocesses; previously
-    completed chunks stay until the worker handles cancel/deletion.
-  - On pause, completion, failure, cancellation, shutdown or idle queue, release model references,
-    caches and GPU memory, and stop encoder/decoder processes.
+  - A paused job holds the single slot; queued jobs wait. A suspended job releases the slot and
+    GPU/RAM so queued jobs may run; resuming a suspended job requires a free slot (`409` while
+    another job is running or paused).
+  - Pause and suspend take effect at the next completed work chunk. Cancel and shutdown abort the
+    in-flight chunk promptly, remove partial files and terminate encoder/decoder subprocesses;
+    previously completed chunks stay until the worker handles cancel/deletion.
+  - On pause, suspend, completion, failure, cancellation, shutdown or idle queue, release model
+    references, caches and GPU memory, and stop encoder/decoder processes.
   - On startup, interrupted `running` jobs resume from saved chunks, `paused` stays paused,
-    `queued` stays queued. `SIGTERM` leaves a running job `running` for next-start resume.
+    `suspended` stays suspended, `queued` stays queued. `SIGTERM` leaves a running job `running`
+    for next-start resume.
 - **Media behavior rules.**
   - Required `mode` option: `2x`, `4x`, `4x-2x` or `4x-3x`; no default. `grain_preset` defaults to
     `Classic35` (`None` disables); `input_pixels` defaults to `native` and the initial service
@@ -144,7 +147,7 @@ long GPU upscale is running.
   `pipeline.AV1Writer`, `pipeline.mux_output` and `pipeline.verify_output`; keep those seams intact
   when refactoring.
 - Media regression tests are in `tests/test_media_regression.py` and are skipped unless
-  `FLASHVSRPLUS_MEDIA_TESTS=1`. They verify real CLI/worker API jobs, pause/resume/shutdown resume,
+  `FLASHVSRPLUS_MEDIA_TESTS=1`. They verify real CLI/worker API jobs, pause/suspend/resume/shutdown resume,
   bit-for-bit non-video stream/attachment preservation, track flags/chapters/tags, native storage
   geometry, all modes, grain continuity and quality metrics against pinned thresholds. Run them
   locally on a GPU-enabled machine before publishing a release; standard GitHub-hosted CI has no

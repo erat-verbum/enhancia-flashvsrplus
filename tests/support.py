@@ -85,7 +85,7 @@ def wait_until(predicate, timeout=5.0, message="condition not reached"):
 
 
 class FakeConverter:
-    """Deterministic converter test double supporting pause/cancel/failure."""
+    """Deterministic converter test double supporting pause/suspend/cancel/failure."""
 
     def __init__(
         self,

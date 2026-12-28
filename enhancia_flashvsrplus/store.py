@@ -11,7 +11,15 @@ from .config import Config, checkpoint_dir_for, work_dir_for
 from .errors import ConflictError, NotFoundError
 from .utils import remove_path, utc_now
 
-STATES = ("queued", "running", "paused", "completed", "failed", "cancelled")
+STATES = (
+    "queued",
+    "running",
+    "paused",
+    "suspended",
+    "completed",
+    "failed",
+    "cancelled",
+)
 TERMINAL_STATES = frozenset({"completed", "failed", "cancelled"})
 
 _SCHEMA = """
@@ -73,7 +81,8 @@ class JobStore:
             active = {
                 row["id"]
                 for row in self._conn.execute(
-                    "SELECT id FROM jobs WHERE state IN ('queued', 'running', 'paused')"
+                    "SELECT id FROM jobs WHERE state IN "
+                    "('queued', 'running', 'paused', 'suspended')"
                 )
             }
         removed: list[str] = []
@@ -151,6 +160,16 @@ class JobStore:
             ).fetchone()
         return row is not None
 
+    def has_slot_holder(self, exclude_job_id: str | None = None) -> bool:
+        """True when a running or paused job owns the single worker slot."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM jobs WHERE state IN ('running', 'paused') "
+                "AND id != ? LIMIT 1",
+                (exclude_job_id or "",),
+            ).fetchone()
+        return row is not None
+
     # ------------------------------------------------------------------
     # Writes
     # ------------------------------------------------------------------
@@ -211,8 +230,14 @@ class JobStore:
     def resume_paused(self, job_id: str) -> dict:
         return self._transition(job_id, ("paused",), "running", eta_seconds=None)
 
+    def resume_suspended(self, job_id: str) -> dict:
+        return self._transition(job_id, ("suspended",), "running", eta_seconds=None)
+
     def pause_running(self, job_id: str) -> dict:
         return self._transition(job_id, ("running",), "paused", eta_seconds=None)
+
+    def suspend_running(self, job_id: str) -> dict:
+        return self._transition(job_id, ("running",), "suspended", eta_seconds=None)
 
     def complete_running(self, job_id: str) -> dict:
         return self._transition(
@@ -238,7 +263,7 @@ class JobStore:
     def cancel_job(self, job_id: str) -> dict:
         return self._transition(
             job_id,
-            ("queued", "running", "paused"),
+            ("queued", "running", "paused", "suspended"),
             "cancelled",
             eta_seconds=None,
             error=None,

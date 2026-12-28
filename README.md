@@ -2,10 +2,10 @@
 
 Dockerized single-GPU worker and direct CLI that upscales one video MKV with
 [FlashVSR+](https://github.com/OpenImagingLab/FlashVSR_Plus) Turbo and writes a new AV1 10-bit MKV.
-It runs one job at a time, supports pause/resume/cancel, persists jobs and resumable chunk
-checkpoints in `/state`, preserves all non-video streams and metadata, enables AV1 film grain by
-default, feeds native anamorphic storage active pixels directly to the model, and **never modifies
-the source MKV or overwrites an existing output**.
+It runs one job at a time, supports pause/suspend/resume/cancel (including enhancia-server
+preemption), persists jobs and resumable chunk checkpoints in `/state`, preserves all non-video
+streams and metadata, enables AV1 film grain by default, feeds native anamorphic storage active
+pixels directly to the model, and **never modifies the source MKV or overwrites an existing output**.
 
 - Product contract: [`REQUIREMENTS.md`](REQUIREMENTS.md)
 - Contributor / agent guide: [`AGENTS.md`](AGENTS.md)
@@ -74,10 +74,17 @@ curl -X POST http://localhost:8080/jobs \
 curl http://localhost:8080/jobs
 curl http://localhost:8080/jobs/<job-id>
 curl -X POST http://localhost:8080/jobs/<job-id>/pause
+curl -X POST http://localhost:8080/jobs/<job-id>/suspend
 curl -X POST http://localhost:8080/jobs/<job-id>/resume
 curl -X POST http://localhost:8080/jobs/<job-id>/cancel
 curl -X DELETE http://localhost:8080/jobs/<job-id>
 ```
+
+`pause` yields at the next chunk boundary but holds the single worker slot. `suspend` yields at the
+same boundary and releases the slot, GPU memory and RAM while keeping checkpoints (`state:
+suspended`); queued jobs may run until the suspended job is resumed with a free slot. `resume`
+accepts `paused` or `suspended` jobs; `cancel` works on `queued`, `running`, `paused` and
+`suspended` jobs.
 
 A job writes `/output/<input stem> - Upscaled.mkv` by default. `options` is required and must
 include `mode`:
@@ -101,6 +108,7 @@ enhancia-flashvsrplus --url http://127.0.0.1:8080 submit "/input/movie.mkv" --mo
 enhancia-flashvsrplus list
 enhancia-flashvsrplus status <job-id>
 enhancia-flashvsrplus pause <job-id>
+enhancia-flashvsrplus suspend <job-id>
 enhancia-flashvsrplus resume <job-id>
 enhancia-flashvsrplus cancel <job-id>
 enhancia-flashvsrplus delete <job-id>
@@ -192,7 +200,7 @@ python3 -m unittest discover -s tests -t . -v
 
 They cover geometry/native storage mapping/layout math, grain presets and chunk seeds, submission
 validation (including deferred `square` rejection), SQLite persistence, FIFO worker
-lifecycle/pause/resume/cancel/recovery, HTTP API and CLI paths, atomic never-overwrite publishing,
+lifecycle/pause/suspend/resume/cancel/recovery, HTTP API and CLI paths, atomic never-overwrite publishing,
 chunk-resume manifests/chunk hashes and stale grain cleanup, keyframe seek, metadata verification, and fixture
 fetch HTTP/checksum verification with stubbed execution.
 
@@ -217,7 +225,7 @@ of truth for fixtures or weights.
 
 The GPU suite covers real CLI and worker API jobs, anamorphic native storage-pixel input,
 letterboxed/pillarboxed/full-frame sources, all four modes, default grain and `None`, grain seed
-continuity across chunks, pause/resume/shutdown chunk reuse, bit-for-bit non-video stream and
+continuity across chunks, pause/suspend/resume/shutdown chunk reuse, bit-for-bit non-video stream and
 attachment preservation, forced/default flags, chapters and Unicode tags, strict publish safety and
 decoded-frame PSNR/SSIM against pinned thresholds.
 
@@ -239,7 +247,7 @@ enhancia_flashvsrplus/
   api.py          HTTP control API (stdlib ThreadingHTTPServer)
   cli.py          worker server, direct local upscale and thin API client
   config.py       environment/container paths
-  control.py      cooperative pause/cancel/shutdown flags
+  control.py      cooperative pause/suspend/cancel/shutdown flags
   converter.py    worker adapter for one persisted job
   errors.py       domain validation/conflict/not-found errors
   checkpoints.py  resumable chunk manifest and hash-checked completed chunks

@@ -62,6 +62,16 @@ class UtilsTests(unittest.TestCase):
         with self.assertRaises(ChunkAborted):
             run_process([sys.executable, "-c", "import time; time.sleep(5)"], control=control)
 
+    def test_control_suspend_is_cooperative_yield_not_abort(self):
+        from enhancia_flashvsrplus.control import JobControl
+
+        control = JobControl()
+        self.assertFalse(control.stop_requested)
+        control.request_suspend()
+        self.assertTrue(control.suspend_requested)
+        self.assertTrue(control.stop_requested)
+        self.assertFalse(control.abort_requested)
+
     def test_publish_file_aborts_before_publish(self):
         from enhancia_flashvsrplus.control import JobControl
         with tempfile.TemporaryDirectory() as tmp:

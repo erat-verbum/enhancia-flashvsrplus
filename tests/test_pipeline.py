@@ -200,19 +200,19 @@ class PipelineStubTests(unittest.TestCase):
         self.assertEqual(self.inference_calls, [16, 16, 8])
         self.assertEqual(self.output_path.read_bytes(), b"chunk16|chunk16|chunk8")
 
-    def test_pause_after_chunk_resume_reuses_saved_chunks(self):
+    def _assert_yield_after_chunk_resumes(self, action):
         control = JobControl()
 
-        def pause_after_first(runtime, batches, writer, *, chunk_seed,
+        def yield_after_first(runtime, batches, writer, *, chunk_seed,
                               abort_check, progress):
             frames = sum(int(b.shape[2]) for b in batches)
             writer.frames = frames - writer.skip_frames
             self.inference_calls.append(frames)
             if len(self.inference_calls) == 1:
-                control.request_pause()
+                getattr(control, f"request_{action}")()
             return None
 
-        with mock.patch.object(pipeline, "_run_inference", side_effect=pause_after_first):
+        with mock.patch.object(pipeline, "_run_inference", side_effect=yield_after_first):
             first = self.run_pipeline(control=control)
         self.assertEqual(first.outcome, pipeline.RunOutcome.STOPPED)
         self.assertEqual(first.frames, 16)
@@ -235,6 +235,12 @@ class PipelineStubTests(unittest.TestCase):
         self.assertEqual(self.inference_calls, [16, 16, 8])
         self.assertEqual(len(self.load_calls), 2)
         self.assertEqual(self.output_path.read_bytes(), b"chunk16|chunk16|chunk8")
+
+    def test_pause_after_chunk_resume_reuses_saved_chunks(self):
+        self._assert_yield_after_chunk_resumes("pause")
+
+    def test_suspend_after_chunk_resume_reuses_saved_chunks(self):
+        self._assert_yield_after_chunk_resumes("suspend")
 
     def test_cancel_aborts_inflight_chunk_and_keeps_previous_chunks(self):
         control = JobControl()
@@ -437,7 +443,7 @@ class PipelineStubTests(unittest.TestCase):
         self.assertFalse(self.output_path.exists())
 
     def test_stop_during_verify_prevents_publish_and_keeps_chunks(self):
-        for action in ("pause", "shutdown", "cancel"):
+        for action in ("pause", "suspend", "shutdown", "cancel"):
             with self.subTest(action=action):
                 control = JobControl()
 

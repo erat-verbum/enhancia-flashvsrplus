@@ -200,7 +200,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_media_options(submit, for_directory=True)
 
     sub.add_parser("list", help="list jobs")
-    for name in ("status", "pause", "resume", "cancel", "delete"):
+    for name in ("status", "pause", "resume", "cancel", "suspend", "delete"):
         cmd = sub.add_parser(name, help=f"{name} a job")
         cmd.add_argument("job_id")
     return ap
@@ -216,7 +216,7 @@ def _run_client(args) -> int:
         elif args.command == "status":
             job_path = urllib.parse.quote(args.job_id, safe="")
             _status, data = _request(base, "GET", f"/jobs/{job_path}")
-        elif args.command in ("pause", "resume", "cancel"):
+        elif args.command in ("pause", "resume", "cancel", "suspend"):
             job_path = urllib.parse.quote(args.job_id, safe="")
             _status, data = _request(
                 base, "POST", f"/jobs/{job_path}/{args.command}"

@@ -81,6 +81,40 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(failed["error"], "boom")
         self.assertIsNone(failed["progress"]["eta_seconds"])
 
+    def test_suspend_resume_slot_and_cancel_transitions(self):
+        a = self.store.create_job({"input": "/input/a.mkv"})
+        self.assertFalse(self.store.has_slot_holder())
+        self.store.claim_queued(a["id"])
+        self.assertTrue(self.store.has_slot_holder())
+        self.assertFalse(self.store.has_slot_holder(exclude_job_id=a["id"]))
+        self.store.update_progress(a["id"], 40, 12)
+        suspended = self.store.suspend_running(a["id"])
+        self.assertEqual(suspended["state"], "suspended")
+        self.assertEqual(
+            suspended["progress"], {"percent": 40, "eta_seconds": None}
+        )
+        self.assertFalse(self.store.has_slot_holder())
+        with self.assertRaises(ConflictError):
+            self.store.suspend_running(a["id"])
+        with self.assertRaises(ConflictError):
+            self.store.pause_running(a["id"])
+        with self.assertRaises(ConflictError):
+            self.store.complete_running(a["id"])
+        with self.assertRaises(ConflictError):
+            self.store.delete_job(a["id"])
+        resumed = self.store.resume_suspended(a["id"])
+        self.assertEqual(resumed["state"], "running")
+        self.assertEqual(
+            resumed["progress"], {"percent": 40, "eta_seconds": None}
+        )
+        with self.assertRaises(ConflictError):
+            self.store.resume_suspended(a["id"])
+        self.store.suspend_running(a["id"])
+        cancelled = self.store.cancel_job(a["id"])
+        self.assertEqual(cancelled["state"], "cancelled")
+        self.assertIsNotNone(cancelled["finished_at"])
+        self.assertFalse(self.store.has_slot_holder())
+
     def test_cancel_transitions(self):
         a = self.store.create_job({"input": "/input/a.mkv"})
         cancelled = self.store.cancel_job(a["id"])
@@ -90,6 +124,11 @@ class StoreTests(unittest.TestCase):
             self.store.cancel_job(a["id"])
         with self.assertRaises(ConflictError):
             self.store.complete_running(a["id"])
+        suspended = self.store.create_job({"input": "/input/b.mkv"})
+        self.store.claim_queued(suspended["id"])
+        self.store.suspend_running(suspended["id"])
+        cancelled = self.store.cancel_job(suspended["id"])
+        self.assertEqual(cancelled["state"], "cancelled")
 
     def test_progress_monotonic_capped_and_only_while_running(self):
         job = self.store.create_job({"input": "/input/a.mkv"})
@@ -125,12 +164,15 @@ class StoreTests(unittest.TestCase):
 
     def test_cleanup_job_files_and_orphans_never_touch_outputs(self):
         active = self.store.create_job({"input": "/input/a.mkv"})
+        suspended = self.store.create_job({"input": "/input/s.mkv"})
+        self.store.claim_queued(suspended["id"])
+        self.store.suspend_running(suspended["id"])
         done = self.store.create_job({"input": "/input/b.mkv"})
         self.store.claim_queued(done["id"])
         self.store.complete_running(done["id"])
         output = Path(self.config.output_dir) / "keep.mkv"
         output.write_bytes(b"output")
-        for job_id in (active["id"], done["id"], "job_deleted"):
+        for job_id in (active["id"], suspended["id"], done["id"], "job_deleted"):
             cdir = self.store.checkpoint_dir(job_id)
             wdir = self.store.work_dir(job_id)
             cdir.mkdir(parents=True)
@@ -142,6 +184,8 @@ class StoreTests(unittest.TestCase):
         self.assertTrue(any("job_deleted" in path for path in removed))
         self.assertTrue(self.store.checkpoint_dir(active["id"]).exists())
         self.assertFalse(self.store.work_dir(active["id"]).exists())
+        self.assertTrue(self.store.checkpoint_dir(suspended["id"]).exists())
+        self.assertFalse(self.store.work_dir(suspended["id"]).exists())
         self.assertFalse(self.store.checkpoint_dir(done["id"]).exists())
         self.assertFalse(self.store.work_dir(done["id"]).exists())
         self.store.cleanup_job_files(active["id"])

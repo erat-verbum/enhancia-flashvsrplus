@@ -8,21 +8,28 @@ non-containerized use. It is an internal worker and **never modifies the source 
 
 ## Worker behavior
 
-- **One job at a time.** Jobs run strictly FIFO; new work waits as `queued`.
-- **Job states:** `queued`, `running`, `paused`, `completed`, `failed`, `cancelled`.
-- **Pause holds the slot.** Pause takes effect at the next completed work chunk (about 10 minutes
-  with default chunking on the reference GPU for 4x/4x-3x production geometry). Completed chunks
-  are saved; on resume, at most the in-flight chunk is repeated.
+- **One job at a time.** Jobs run strictly FIFO; new work waits as `queued`. Only one job is
+  actively running at a time.
+- **Job states:** `queued`, `running`, `paused`, `suspended`, `completed`, `failed`, `cancelled`.
+- **Pause and suspend yield at a chunk boundary.** Pause and suspend take effect at the next
+  completed work chunk (about 10 minutes with default chunking on the reference GPU for
+  4x/4x-3x production geometry). Completed chunks are saved; on resume, at most the in-flight
+  chunk is repeated.
+- **Pause holds the slot; suspend releases it.** A `paused` job keeps the single worker slot, so
+  queued jobs wait. A `suspended` job releases its slot, GPU memory and RAM; queued jobs may run
+  while it remains suspended, and resuming it requires a free slot (`409` while another job is
+  running or paused).
 - **Restart resumes work.** Job records, queue order and checkpoints live in `/state`. After a
-  restart, queued jobs stay queued, paused jobs stay paused, and an interrupted `running` job resumes
-  from its last completed chunk automatically. Finished records are kept until deleted.
+  restart, queued jobs stay queued, paused jobs stay paused, suspended jobs stay suspended, and an
+  interrupted `running` job resumes from its last completed chunk automatically. Finished records
+  are kept until deleted.
 - **Cancel cleans up.** Cancelling a `queued` job marks it `cancelled` immediately. Cancelling a
-  `running` or `paused` job stops promptly, removes temporary files, checkpoints and partial
-  outputs, then marks it `cancelled`.
+  `running`, `paused` or `suspended` job stops promptly, removes temporary files, checkpoints and
+  partial outputs, then marks it `cancelled`.
 - **Release memory when not running.** Inference and encoding processes run only while a job is
-  actively upscaling. On pause, completion, failure, cancellation or an empty queue they shut down
-  and per-job buffers are released, freeing GPU memory and RAM. Resume reloads the model lazily;
-  reload and kernel initialization time count as part of the resumed run.
+  actively upscaling. On pause, suspend, completion, failure, cancellation or an empty queue they
+  shut down and per-job buffers are released, freeing GPU memory and RAM. Resume reloads the model
+  lazily; reload and kernel initialization time count as part of the resumed run.
 - **Safe output.** Final files are verified in the work directory and published atomically. A job
   never overwrites an existing file, and a failed verification or job publishes no partial final
   output and leaves any existing destination untouched.
@@ -42,9 +49,9 @@ Python standard library already includes it.
   and layout, frame rate, chunking, seeds and grain-table hash) plus each chunk's SHA-256 digest.
   Completed chunks are verified and reused on resume; mismatches and corrupt chunks are rejected
   rather than silently combined.
-- **Startup recovery:** The worker reads SQLite, keeps queued jobs queued and paused jobs paused,
-  resumes interrupted `running` jobs from their last completed chunk, discards any incomplete
-  in-flight chunk, and removes orphaned temporary work from terminal jobs.
+- **Startup recovery:** The worker reads SQLite, keeps queued jobs queued, paused jobs paused and
+  suspended jobs suspended, resumes interrupted `running` jobs from their last completed chunk,
+  discards any incomplete in-flight chunk, and removes orphaned temporary work from terminal jobs.
 - **Cleanup:** A worker job that completes, fails or is cancelled removes its checkpoint and work
   files. `DELETE /jobs/{id}` also removes its database row; neither ever touches files in `/output`.
   The direct CLI keeps completed chunks for resume after interruption or verification failure until
@@ -65,13 +72,15 @@ requires no authentication (internal network only).
 | `POST`   | `/jobs`                | Submit a job; return `201` with the job record.              |
 | `GET`    | `/jobs`                | List all job records.                                        |
 | `GET`    | `/jobs/{id}`           | Return one job record.                                       |
-| `POST`   | `/jobs/{id}/pause`     | Pause a `running` job; return its record once paused.        |
-| `POST`   | `/jobs/{id}/resume`    | Resume a `paused` job; return its record.                    |
-| `POST`   | `/jobs/{id}/cancel`    | Cancel a `queued`, `running` or `paused` job; return record. |
+| `POST`   | `/jobs/{id}/pause`     | Pause a `running` job (holding its slot); return record once paused. |
+| `POST`   | `/jobs/{id}/suspend`   | Suspend a `running` job, releasing slot/GPU/RAM; return record once `suspended`. |
+| `POST`   | `/jobs/{id}/resume`    | Resume a `paused` or `suspended` job from its checkpoint; return its record. |
+| `POST`   | `/jobs/{id}/cancel`    | Cancel a `queued`, `running`, `paused` or `suspended` job; return record. |
 | `DELETE` | `/jobs/{id}`           | Delete a finished/failed/cancelled record (not its outputs). |
 
-Unknown job IDs return `404`. Invalid transitions (for example pausing a completed job or deleting
-an active job) return `409`. Invalid payloads, options or paths return `400`.
+Unknown job IDs return `404`. Invalid transitions (for example pausing a completed job, resuming a
+suspended job while another job holds the slot, or deleting an active job) return `409`. Invalid
+payloads, options or paths return `400`.
 
 ### Job record
 
@@ -98,9 +107,9 @@ Every endpoint that returns a job returns the same worker-agnostic shape:
 | ---------------------- | ----------------------------------------------------------------------------------- |
 | `id`                   | Opaque unique job identifier.                                                       |
 | `parameters`           | Exact submission JSON, persisted and returned unchanged so callers can recover the source MKV, destination and options. |
-| `state`                | One of the six states above.                                                        |
+| `state`                | One of the seven states above.                                                      |
 | `progress.percent`     | Overall completion, `0`–`100`. Never decreases; reaches `100` only on `completed`.  |
-| `progress.eta_seconds` | Whole seconds remaining while running, or `null` when unknown (queued, paused, done). |
+| `progress.eta_seconds` | Whole seconds remaining while running, or `null` when unknown (queued, paused, suspended, done). |
 | `error`                | `null`, or a human-readable message when `state` is `failed`.                       |
 | `created_at` / `started_at` / `finished_at` | RFC 3339 UTC timestamps; `null` if not reached.        |
 
@@ -206,8 +215,8 @@ and no legacy overwrite path remains.
     sizing, fixed mode canvases and padding, direct storage-pixel input resizing, and rejection of
     the deferred `square` input mode;
   - options and worker lifecycle: required `mode`, `input_pixels` validation, payload validation
-    and status codes, FIFO order, pause/resume/cancel/delete, SQLite persistence, startup recovery
-    and atomic never-overwrite publishing;
+    and status codes, FIFO order, pause/suspend/resume/cancel/delete, suspended slot release and
+    resume conflicts, SQLite persistence, startup recovery and atomic never-overwrite publishing;
   - chunk resume: completed chunks reused, in-flight work repeated, manifest mismatches rejected
     and stale grain tables removed;
   - grain presets: loading, case-insensitive selection, `Classic35` default, `None` disabling and
@@ -222,7 +231,7 @@ and no legacy overwrite path remains.
     modes (`2x`, `4x`, `4x-2x`, `4x-3x`);
   - default film grain (`Classic35`) and `grain_preset: None`, including grain continuity across a
     chunk boundary;
-  - pause/resume and interruption, verifying completed chunks are reused;
+  - pause, suspend/resume and interruption, verifying completed chunks are reused;
   - stream and metadata preservation with multiple audio tracks, DVD subtitles, chapters,
     attachments, forced/default flags and tags;
   - exact checks on codec, pixel format, colour tags, dimensions, frame count, frame rate, stream
@@ -247,7 +256,7 @@ and no legacy overwrite path remains.
   CPU fallback. Inference GPU memory and workflow RAM are held only while a job is actively
   running. Host RAM should accommodate the workflow's roughly 23 GiB observed peak (32 GiB or more
   recommended).
-- **Chunking and pause latency:** Default chunk duration is 60 seconds of source video (about 1,500
+- **Chunking and yield latency:** Default chunk duration is 60 seconds of source video (about 1,500
   frames at 25 fps plus a 128-frame lead-in, roughly 10 minutes per completed chunk at the measured
   ~2.6 fps on 4x/4x-3x production geometry). Chunk duration and lead-in are configurable for the
   worker and direct CLI; 2x jobs complete chunks faster.
@@ -311,7 +320,8 @@ GitHub Actions runs CI and publishes release images to GitHub Container Registry
 
 ## Non-goals
 
-- Parallel job execution; a paused job holds the single worker slot.
+- Parallel job execution; only one job actively runs at a time, a paused job holds the single
+  worker slot, and a suspended job releases the slot for queued work.
 - CPU-only execution, alternate upscalers/models, or model preset selection beyond `turbo`.
 - The upstream generic MP4 inference CLI/Python API as a product interface, or `base`/`v1`
   presets.
