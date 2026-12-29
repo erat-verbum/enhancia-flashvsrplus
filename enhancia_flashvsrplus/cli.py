@@ -417,8 +417,19 @@ def _run_server(args) -> int:
 
 
 def main(argv=None) -> int:
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    if args_list and args_list[0] == "_job":
+        if len(args_list) != 3:
+            print(
+                "ERROR: internal _job requires control and event fds",
+                file=sys.stderr,
+            )
+            return 2
+        from .child import run_child
+
+        return run_child(int(args_list[1]), int(args_list[2]))
     parser = _build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(args_list)
     if args.command == "serve":
         return _run_server(args)
     if args.command == "upscale":

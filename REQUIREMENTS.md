@@ -26,10 +26,14 @@ non-containerized use. It is an internal worker and **never modifies the source 
 - **Cancel cleans up.** Cancelling a `queued` job marks it `cancelled` immediately. Cancelling a
   `running`, `paused` or `suspended` job stops promptly, removes temporary files, checkpoints and
   partial outputs, then marks it `cancelled`.
-- **Release memory when not running.** Inference and encoding processes run only while a job is
-  actively upscaling. On pause, suspend, completion, failure, cancellation or an empty queue they
-  shut down and per-job buffers are released, freeing GPU memory and RAM. Resume reloads the model
-  lazily; reload and kernel initialization time count as part of the resumed run.
+- **Release memory when not running.** The persistent worker process handles only the HTTP API,
+  queue, SQLite state and control; it does not import the model stack or initialize CUDA. Each
+  conversion attempt runs in a disposable child process that owns inference, encoding and its
+  decoder/encoder subprocesses. On pause, suspend, completion, failure, cancellation, shutdown or
+  an empty queue no conversion child remains: it exits and the OS reclaims all model and workflow
+  RAM, module/allocator caches, CUDA context and GPU memory. Paused and suspended jobs keep only
+  their SQLite record and checkpoints. Resume reloads the model lazily in a new child process;
+  reload and kernel initialization time count as part of the resumed run.
 - **Safe output.** Final files are verified in the work directory and published atomically. A job
   never overwrites an existing file, and a failed verification or job publishes no partial final
   output and leaves any existing destination untouched.

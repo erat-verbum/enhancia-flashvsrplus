@@ -85,7 +85,7 @@ product contract. This file explains the repository structure and how to change 
 | HTTP API | `enhancia_flashvsrplus/api.py` |
 | CLI (server, direct upscale, client) | `enhancia_flashvsrplus/cli.py`, `__main__.py` |
 | Submission validation | `enhancia_flashvsrplus/jobspec.py` |
-| Worker converter adapter | `enhancia_flashvsrplus/converter.py` |
+| Worker converter adapter / isolated child | `enhancia_flashvsrplus/converter.py`, `child.py`, `outcomes.py` |
 | Domain errors | `enhancia_flashvsrplus/errors.py` |
 | Cache env bootstrap | `enhancia_flashvsrplus/__init__.py` |
 | Atomic filesystem helpers | `enhancia_flashvsrplus/utils.py` |
@@ -109,7 +109,7 @@ python3 -m unittest discover -s tests -t . -v
 
 # Individual suites
 python3 -m unittest tests.test_geometry tests.test_grain tests.test_jobspec
-python3 -m unittest tests.test_store tests.test_worker tests.test_api tests.test_cli
+python3 -m unittest tests.test_store tests.test_worker tests.test_api tests.test_cli tests.test_converter
 python3 -m unittest tests.test_utils tests.test_pipeline tests.test_fixture_manifest
 
 # Direct CLI without container
@@ -146,6 +146,11 @@ long GPU upscale is running.
   `detect_geometry`, `build_layout`, `_load_runtime`, `_release_runtime`, `_run_inference`,
   `pipeline.frames.ffmpeg_frame_chunks`, `pipeline.AV1Writer`, `pipeline.mux_output` and
   `pipeline.verify_output`; keep those seams intact when refactoring.
+- The default API worker runs each conversion attempt in an isolated child process; the persistent
+  parent must stay free of torch/CUDA/inference imports. Default tests cover the parent/child
+  adapter with a stdlib fake child (`tests/test_converter.py`); injected `FakeConverter` still runs
+  in-process for worker/API transition tests. Do not expect parent-side `pipeline` mocks to affect
+  the default isolated worker conversion.
 - Media regression tests are in `tests/test_media_regression.py` and are skipped unless
   `FLASHVSRPLUS_MEDIA_TESTS=1`. They verify real CLI/worker API jobs, pause/suspend/resume/shutdown resume,
   bit-for-bit non-video stream/attachment preservation (including cover-art `attached_pic`

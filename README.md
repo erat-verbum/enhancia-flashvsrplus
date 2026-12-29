@@ -38,7 +38,9 @@ needs no network access at runtime. An NVIDIA GPU is required, with a **24 GB VR
 fully supported 4x/4K operation (RTX 4090 / 24 GB class tested); lower-VRAM GPUs are best-effort and
 unsupported, and there is no CPU fallback. Host RAM should accommodate the roughly 23 GiB observed
 peak (32 GiB or more recommended). Model memory and workflow buffers are released whenever no job
-is actively upscaling.
+is actively upscaling: each conversion attempt runs in a disposable child process, so when it exits
+the OS reclaims its RAM, model/module caches, CUDA context and VRAM, leaving only the lightweight
+API/SQLite worker process.
 
 Defaults: API on `0.0.0.0:8080`; inputs under `/input` (read-only); outputs under `/output`; SQLite
 database, completed chunk checkpoints and transient work files under `/state` (a local persistent
@@ -80,11 +82,11 @@ curl -X POST http://localhost:8080/jobs/<job-id>/cancel
 curl -X DELETE http://localhost:8080/jobs/<job-id>
 ```
 
-`pause` yields at the next chunk boundary but holds the single worker slot. `suspend` yields at the
-same boundary and releases the slot, GPU memory and RAM while keeping checkpoints (`state:
-suspended`); queued jobs may run until the suspended job is resumed with a free slot. `resume`
-accepts `paused` or `suspended` jobs; `cancel` works on `queued`, `running`, `paused` and
-`suspended` jobs.
+`pause` yields at the next chunk boundary but holds the single worker slot. The conversion child
+exits, releasing GPU memory and RAM. `suspend` yields at the same boundary and releases the slot,
+GPU memory and RAM while keeping checkpoints (`state: suspended`); queued jobs may run until the
+suspended job is resumed with a free slot. `resume` starts a new conversion child for a `paused` or
+`suspended` job; `cancel` works on `queued`, `running`, `paused` and `suspended` jobs.
 
 A job writes `/output/<input stem> - Upscaled.mkv` by default. `options` is required and must
 include `mode`:

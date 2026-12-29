@@ -62,6 +62,44 @@ class WorkerTests(unittest.TestCase):
         self.assertTrue((output_dir / "movie - Upscaled.mkv").is_file())
         self.assertTrue((output_dir / "custom.mkv").is_file())
 
+    def test_terminal_state_is_not_visible_until_cleanup_finishes(self):
+        fake = FakeConverter(write_output=True)
+        manager = self.new_manager(fake)
+        cleanup_started = threading.Event()
+        release_cleanup = threading.Event()
+        original_cleanup = manager.store.cleanup_job_files
+
+        def slow_cleanup(job_id):
+            cleanup_started.set()
+            self.assertTrue(release_cleanup.wait(timeout=5.0))
+            original_cleanup(job_id)
+
+        manager.store.cleanup_job_files = slow_cleanup
+        try:
+            manager.start()
+            job = manager.submit(make_submission(self.mkv))
+            wait_until(cleanup_started.is_set)
+            seen = {}
+            reader_done = threading.Event()
+
+            def read_job():
+                seen["job"] = manager.get_job(job["id"])
+                reader_done.set()
+
+            reader = threading.Thread(target=read_job)
+            reader.start()
+            time.sleep(0.1)
+            self.assertFalse(reader_done.is_set())
+            release_cleanup.set()
+            reader.join(timeout=5.0)
+            self.assertTrue(reader_done.is_set())
+            self.assertEqual(seen["job"]["state"], "completed")
+            self.assertFalse(manager.store.work_dir(job["id"]).exists())
+            self.assertFalse(manager.store.checkpoint_dir(job["id"]).exists())
+        finally:
+            release_cleanup.set()
+            manager.store.cleanup_job_files = original_cleanup
+
     def test_pause_holds_slot_releases_resources_and_resume_continues(self):
         gate = threading.Event()
         fake = FakeConverter(complete_event=gate)

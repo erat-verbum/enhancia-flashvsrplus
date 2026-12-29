@@ -9,7 +9,6 @@ import shutil
 import time
 import uuid
 from dataclasses import dataclass
-from enum import Enum
 from math import gcd, lcm
 from pathlib import Path
 
@@ -19,6 +18,7 @@ from .control import JobControl
 from .errors import ChunkAborted
 from .jobspec import JobOptions
 from .media import Layout, MediaInfo, build_layout, detect_geometry, probe_json, probe_media
+from .outcomes import RunOutcome
 from .progress import TimelineUI, format_duration
 from .utils import (
     file_sha256,
@@ -28,11 +28,6 @@ from .utils import (
     write_json_atomic,
 )
 from .writer import AV1Writer
-
-
-class RunOutcome(str, Enum):
-    COMPLETED = "completed"
-    STOPPED = "stopped"
 
 
 @dataclass

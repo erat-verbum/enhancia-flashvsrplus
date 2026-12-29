@@ -6,7 +6,7 @@ import threading
 
 from .config import Config
 from .control import JobControl
-from .converter import RunOutcome, run_conversion
+from .converter import RunOutcome, run_conversion_isolated
 from .errors import ConflictError, NotFoundError
 from .jobspec import resolve_submission
 from .store import JobStore
@@ -18,7 +18,7 @@ class JobManager:
     def __init__(self, config: Config, store: JobStore | None = None, converter=None):
         self.config = config
         self.store = store or JobStore(config)
-        self.converter = converter or run_conversion
+        self.converter = converter or run_conversion_isolated
         self._cond = threading.Condition(threading.RLock())
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -79,10 +79,12 @@ class JobManager:
             return record
 
     def list_jobs(self) -> list[dict]:
-        return self.store.list_jobs()
+        with self._cond:
+            return self.store.list_jobs()
 
     def get_job(self, job_id: str) -> dict:
-        return self.store.get_job(job_id)
+        with self._cond:
+            return self.store.get_job(job_id)
 
     def _control_for_running_locked(self, job_id: str) -> JobControl:
         """Wait briefly for the worker loop to attach a control object to a running job."""
